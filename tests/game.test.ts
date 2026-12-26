@@ -101,3 +101,23 @@ test('load failures, stale players and empty rooms recover', async () => {
   game.sweep(74000)
   await expect(send(0, { type: 'join', code })).rejects.toThrow('not found')
 })
+
+test('a Worker restart preserves the round, votes and host identity until the room expires', async () => {
+  const { game, view, ids, ready } = await lobby()
+  const end = await ready()
+  const tracksBefore = ids.map((_, i) => view(i, end - 1).track)
+  const restored = new Game(structuredClone(game.snapshot()))
+  for (const [i, id] of ids.entries()) {
+    const current = restored.view(users[i].id, end - 1)!
+    expect(current.host).toBe(i === 0)
+    expect(current.me).toBe(id)
+    expect(current.track).toEqual(tracksBefore[i])
+    expect(current.startAt).toBe(end - 30_000)
+  }
+  await restored.act(users[0], { type: 'vote', number: 1, target: ids[1] }, tracks, end)
+  const voting = new Game(structuredClone(restored.snapshot()))
+  expect(voting.view(users[0].id, end)?.myVote).toBe(ids[1])
+  expect(voting.view(users[1].id, end)?.votes).toBe(1)
+  voting.sweep(end + 36_000)
+  expect(voting.snapshot()).toBeUndefined()
+})

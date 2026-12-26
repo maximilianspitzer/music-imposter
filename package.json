@@ -5,9 +5,11 @@
   "scripts": {
     "dev": "bun --watch src/server/index.ts",
     "start": "bun src/server/index.ts",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc -p tsconfig.worker.json",
     "test": "bun test",
-    "test:browser": "playwright test"
+    "test:browser": "playwright test",
+    "build:client": "bun build src/client/index.html --outdir dist/client --minify",
+    "deploy": "cf deploy"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^6.0.0",
@@ -16,8 +18,11 @@
     "preact": "^11.3.0"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
     "@playwright/test": "^1.66.1",
     "@types/bun": "^1.5.0",
-    "typescript": "^7.1.2"
+    "cf": "1.4.0",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
   }
 }

@@ -11,5 +11,6 @@
     "types": ["bun"],
     "skipLibCheck": true
   },
-  "include": ["src", "tests", "playwright.config.ts"]
+  "exclude": ["src/server/worker.ts"],
+  "include": ["src", "tests", "playwright.config.ts", "cloudflare.config.ts", "wrangler.config.ts"]
 }

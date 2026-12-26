@@ -3,10 +3,10 @@ import { randomBytes } from 'node:crypto'
 import type { Track } from '../shared'
 import { GameError } from './game'
 
-export function createAuth(origin: string, clientId: string) {
+export function createAuth(origin: string, clientId: string, secret = randomBytes(32).toString('hex')) {
   return betterAuth({
     baseURL: origin,
-    secret: randomBytes(32).toString('hex'),
+    secret,
     session: {
       expiresIn: 8 * 60 * 60,
       cookieCache: { enabled: true, strategy: 'jwe', maxAge: 8 * 60 * 60 },

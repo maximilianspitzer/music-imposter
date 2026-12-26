@@ -42,10 +42,25 @@ function cancel(room: Room, message: string) {
   room.message = message
 }
 
+export type GameState = {
+  rooms: Map<string, Room>
+  seats: Map<string, { room: Room; player: Member }>
+}
+
 // The keys are private Spotify identities. Only room-local IDs leave the server.
 export class Game {
-  private rooms = new Map<string, Room>()
-  private seats = new Map<string, { room: Room; player: Member }>()
+  private rooms: GameState['rooms']
+  private seats: GameState['seats']
+
+  constructor(state?: GameState) {
+    this.rooms = state?.rooms ?? new Map()
+    this.seats = state?.seats ?? new Map()
+  }
+
+  // Store both indexes together so structured clone preserves shared player references.
+  snapshot(): GameState | undefined {
+    if (this.rooms.size) return { rooms: this.rooms, seats: this.seats }
+  }
 
   private join(user: Player, room: Room, now: number) {
     if (room.round && !room.round.result) throw new GameError('A round is in progress.')
