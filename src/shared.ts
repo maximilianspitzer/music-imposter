@@ -44,7 +44,7 @@ export type Action =
   | { type: 'join'; code: string }
   | { type: 'start'; source?: Source; full?: boolean }
   | { type: 'leave' }
-  | { type: 'ready' | 'playing' | 'failed' | 'end'; number: number }
+  | { type: 'ready' | 'playing' | 'failed' | 'cancel' | 'end'; number: number }
   | { type: 'audioTrace'; number: number; event: string }
   | { type: 'audioIssue'; number: number; reason: string }
   | { type: 'vote'; number: number; target: string }

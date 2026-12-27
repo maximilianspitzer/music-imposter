@@ -166,14 +166,14 @@ export function Listening({ room, offset, send }: Props) {
       <p>Spotify · {issue}</p>
       <button class="primary" onClick={() => {
         trace('retry')
-        if (['device', 'token', 'authentication_error', 'initialization_error', 'account_error'].includes(issue)) return location.reload()
+        if (['play-404', 'transfer-404', 'device', 'token', 'authentication_error', 'initialization_error', 'account_error'].includes(issue)) return location.reload()
         activatePremium()
         setIssue('')
         setAttempt(n => n + 1)
       }}>Retry audio</button>
     </>}
     {blocked && <button class="primary" onClick={() => { trace('retry'); device.current?.retry() }}><Icon name="spotify"/>Enable audio</button>}
-    {!startAt && slow && <button class="text-btn" onClick={() => send({ type: 'failed', number })}>Back to room</button>}
+    {!startAt && slow && <button class="text-btn" onClick={() => send({ type: 'cancel', number })}>Back to room</button>}
     {startAt && full && room.host && <button class="secondary" onClick={() => send({ type: 'end', number })}>Vote now</button>}
   </section>
 }

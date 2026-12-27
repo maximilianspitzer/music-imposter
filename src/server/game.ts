@@ -161,13 +161,13 @@ export class Game {
     if (!round || round.result || action.number !== room.number) throw new GameError('Round changed.')
     if (action.type === 'audioTrace') {
       if (typeof action.event !== 'string' ||
-          !playbackReasons.has(action.event) && !/^(muted|fixed-volume|http-[245]\d{2}|paused|hold|retry|resume|mismatch|blocked|resumed)$/.test(action.event)) {
+          !playbackReasons.has(action.event) && !/^(muted|fixed-volume|(http|transfer)-[245]\d{2}|paused|hold|retry|resume|mismatch|blocked|resumed)$/.test(action.event)) {
         throw new GameError('Invalid playback trace.')
       }
       logAudio(room, action.event, now, player)
     } else if (action.type === 'audioIssue') {
       if (typeof action.reason !== 'string' ||
-          !/^(play-[45]\d{2}|play-network|token|device|playback|park|volume|cue-timeout|play-timeout|authentication_error|initialization_error|account_error)$/.test(action.reason)) {
+          !/^((play|transfer)-[45]\d{2}|play-network|token|device|playback|park|volume|cue-timeout|play-timeout|authentication_error|initialization_error|account_error)$/.test(action.reason)) {
         throw new GameError('Invalid playback issue.')
       }
       if (!round.startAt) {
@@ -176,6 +176,10 @@ export class Game {
       }
       logAudio(room, action.reason, now, player)
     } else if (action.type === 'failed') {
+      // Older clients sent this automatically on any Spotify failure.
+      logAudio(room, 'legacy-failure', now, player)
+      throw new GameError('Refresh this page to reconnect audio.')
+    } else if (action.type === 'cancel') {
       logAudio(room, 'cancel', now, player)
       if (phase(room, now) !== 'voting') cancel(room, 'A player stopped the round.')
     } else if (action.type === 'ready') {

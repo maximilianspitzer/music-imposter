@@ -141,3 +141,18 @@ test('an ineligible Spotify account releases the device and cannot start playbac
   expect(events).toEqual(['connected', 'disconnected'])
   expect(requests).toHaveLength(0)
 })
+
+test('persistent 404 transfers once and never falls back to another Spotify device', async () => {
+  const { player, callbacks } = await device()
+  const calls: string[] = []
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init)
+    const url = new URL(request.url)
+    calls.push(url.pathname + url.search)
+    return new Response(null, { status: url.pathname.endsWith('/play') ? 404 : 204 })
+  }, { preconnect: fetch.preconnect })
+  const error = await new Promise<string>(failed => player!.cue('alpha', 12000, { ...callbacks, failed }))
+  expect(error).toBe('play-404')
+  const target = '/v1/me/player/play?device_id=our%20device'
+  expect(calls).toEqual([target, '/v1/me/player', target])
+})

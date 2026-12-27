@@ -127,10 +127,15 @@ function connect(update?: (status: Connection) => void) {
     pending = new AbortController()
     const { signal } = pending
     // Omitting device_id would start music on whichever Spotify device was last active.
-    const url = 'https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(device)
+    const target = device
+    const endpoint = 'https://api.spotify.com/v1/me/player'
+    const url = endpoint + '/play?device_id=' + encodeURIComponent(target)
+    let transferred = false
+    let refreshed = false
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const value = !accessToken || attempt ? await token().catch(() => '') : accessToken
+      while (!signal.aborted) {
+        if (device !== target) return fail(current)
+        const value = accessToken || await token().catch(() => '')
         if (!value) return fail(current, 'token')
         if (signal.aborted) return
         accessToken = value
@@ -142,12 +147,31 @@ function connect(update?: (status: Connection) => void) {
         if (signal.aborted) return
         current.cue.trace?.('http-' + response.status)
         if (response.ok) return
-        if (response.status !== 401 || attempt) {
-          const body = await response.json().catch(() => null)
-          if (signal.aborted) return
-          if (playbackReasons.has(body?.error?.reason)) current.cue.trace?.(body.error.reason)
-          return fail(current, 'play-' + response.status)
+        if (response.status === 401 && !refreshed) {
+          refreshed = true
+          accessToken = ''
+          continue
         }
+        // Connect can report SDK readiness before this device is addressable.
+        // Transfer once, then retry only on this browser, never the default player.
+        if (response.status === 404 && !transferred && device === target) {
+          transferred = true
+          const transfer = await fetch(endpoint, {
+            method: 'PUT', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
+            headers: { Authorization: 'Bearer ' + value, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_ids: [target], play: false }),
+          })
+          if (signal.aborted) return
+          current.cue.trace?.('transfer-' + transfer.status)
+          if (!transfer.ok) return fail(current, 'transfer-' + transfer.status)
+          // Spotify does not guarantee ordering across player commands.
+          await new Promise(resolve => setTimeout(resolve, 600))
+          continue
+        }
+        const body = await response.json().catch(() => null)
+        if (signal.aborted) return
+        if (playbackReasons.has(body?.error?.reason)) current.cue.trace?.(body.error.reason)
+        return fail(current, 'play-' + response.status)
       }
     } catch {
       if (!signal.aborted) fail(current, 'play-network')
