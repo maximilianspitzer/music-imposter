@@ -9,6 +9,7 @@ export function createAuth(origin: string, clientId: string, secret = randomByte
       expiresIn: 8 * 60 * 60,
       cookieCache: { enabled: true, strategy: 'jwe', version: 'playback-v1', maxAge: 8 * 60 * 60 },
     },
+    logger: { disabled: true },
     telemetry: { enabled: false },
     socialProviders: {
       spotify: {

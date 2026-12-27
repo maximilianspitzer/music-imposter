@@ -1,5 +1,7 @@
-type Errors = { blocked(): void; failed(): void }
-type CueEvents = Errors & { ready(): void }
+import { playbackReasons } from '../shared'
+
+type Errors = { blocked(): void; failed(reason: string): void }
+type CueEvents = Errors & { ready(): void; trace?(event: string): void }
 type PlayEvents = Errors & { playing(): void }
 
 export interface Premium {
@@ -92,11 +94,11 @@ function connect(update?: (status: Connection) => void) {
     clearTimeout(blockedTimer)
     pause()
   }
-  function fail(current = round) {
+  function fail(current = round, reason = 'device') {
     if (!current || current !== round) return
     stop()
     const events = current.play ?? current.cue
-    events.failed()
+    events.failed(reason)
   }
   function blocked() {
     clearTimeout(blockedTimer)
@@ -128,7 +130,8 @@ function connect(update?: (status: Connection) => void) {
     const url = 'https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(device)
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const value = !accessToken || attempt ? await token() : accessToken
+        const value = !accessToken || attempt ? await token().catch(() => '') : accessToken
+        if (!value) return fail(current, 'token')
         if (signal.aborted) return
         accessToken = value
         const response = await fetch(url, {
@@ -136,12 +139,18 @@ function connect(update?: (status: Connection) => void) {
           headers: { Authorization: 'Bearer ' + value, 'Content-Type': 'application/json' },
           body: JSON.stringify({ uris: [current.uri], position_ms: current.position }),
         })
-        if (signal.aborted || response.ok) return
-        if (response.status !== 401) break
+        if (signal.aborted) return
+        current.cue.trace?.('http-' + response.status)
+        if (response.ok) return
+        if (response.status !== 401 || attempt) {
+          const body = await response.json().catch(() => null)
+          if (signal.aborted) return
+          if (playbackReasons.has(body?.error?.reason)) current.cue.trace?.(body.error.reason)
+          return fail(current, 'play-' + response.status)
+        }
       }
-      fail(current)
     } catch {
-      if (!signal.aborted) fail(current)
+      if (!signal.aborted) fail(current, 'play-network')
     }
   }
 
@@ -163,6 +172,7 @@ function connect(update?: (status: Connection) => void) {
       current.muted = await local.getVolume() === 0
     } catch { current.muted = false }
     if (round !== current) return
+    current.cue.trace?.(current.muted ? 'muted' : 'fixed-volume')
     if (!current.muted) return cued(current)
     current.stage = 'loading'
     void start(current)
@@ -177,14 +187,17 @@ function connect(update?: (status: Connection) => void) {
       if (round !== current) return
       await local.seek(current.position)
       cued(current)
-    } catch { fail(current) }
+    } catch { fail(current, 'park') }
   }
 
   function changed(state: State | null) {
     if (closed) return
     if (!state || !round || state.track_window.current_track.uri !== round.uri) {
       if (round) round.loaded = false
-      if (state && !state.paused) pause()
+      if (state && !state.paused) {
+        round?.cue.trace?.('mismatch')
+        pause()
+      }
       return
     }
     if (round.stage === 'checking' || round.stage === 'ready') {
@@ -195,6 +208,7 @@ function connect(update?: (status: Connection) => void) {
     if (round.stage !== 'starting' && round.stage !== 'loading') return
     clearTimeout(blockedTimer)
     if (state.paused) {
+      round.cue.trace?.('paused')
       // A transfer can land paused on iOS even after a successful Join gesture.
       const current = round
       blockedTimer = setTimeout(() => {
@@ -214,6 +228,7 @@ function connect(update?: (status: Connection) => void) {
 
   function resume(current: Round) {
     if (!current.loaded || !player) return void start(current)
+    current.cue.trace?.('resume')
     player.resume().catch(() => { if (round === current) blocked() })
   }
 
@@ -224,11 +239,11 @@ function connect(update?: (status: Connection) => void) {
       void prepare(round)
     },
     play(events) {
-      if (!round || round.stage !== 'ready' || !player) return events.failed()
+      if (!round || round.stage !== 'ready' || !player) return events.failed('device')
       const current = round
       current.play = events
       current.stage = 'starting'
-      if (current.muted) player.setVolume(volume).catch(() => fail(current))
+      if (current.muted) player.setVolume(volume).catch(() => fail(current, 'volume'))
       resume(current)
     },
     retry() {
@@ -264,7 +279,7 @@ function connect(update?: (status: Connection) => void) {
         getOAuthToken: callback => {
           token().then(value => {
             if (!closed) callback(accessToken = value)
-          }).catch(close)
+          }).catch(() => { fail(round, 'token'); close() })
         },
       })
       player.addListener('ready', ({ device_id }) => {
@@ -275,14 +290,15 @@ function connect(update?: (status: Connection) => void) {
       })
       player.addListener('not_ready', () => { device = ''; update?.('unavailable'); fail() })
       player.addListener('account_error', () => {
+        fail(round, 'account_error')
         update?.('free')
         update = undefined
         close()
       })
       for (const error of ['initialization_error', 'authentication_error']) {
-        player.addListener(error, close)
+        player.addListener(error, () => { fail(round, error); close() })
       }
-      player.addListener('playback_error', () => fail())
+      player.addListener('playback_error', () => fail(round, 'playback'))
       player.addListener('autoplay_failed', blocked)
       player.addListener('player_state_changed', changed)
       player.connect().then(ok => { if (!ok) close() }).catch(close)

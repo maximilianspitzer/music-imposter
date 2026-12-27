@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto'
 import { isSource, type Source } from '../genres'
-import { CLIP_MS, CODE_LENGTH, MIN_PLAYERS, type Action, type Player, type RoomView, type Track } from '../shared'
+import { playbackReasons, CLIP_MS, CODE_LENGTH, MIN_PLAYERS, type Action, type Player, type RoomView, type Track } from '../shared'
 
 export class GameError extends Error {}
 
@@ -43,6 +43,17 @@ function phase(room: Room, now: number): RoomView['phase'] {
   if (round.result) return 'results'
   if (!round.startAt) return 'loading'
   return !round.ended && now < round.startAt + round.durationMs ? 'listening' : 'voting'
+}
+
+function logAudio(room: Room, event: string, now: number, player?: Member) {
+  const round = room.round!
+  console.info({
+    message: 'spotify-audio ' + event, round: room.number, roundTime: round.loadingAt,
+    seat: player ? room.players.indexOf(player) + 1 : undefined,
+    elapsedMs: now - round.loadingAt, launchDeltaMs: round.playAt && now - round.playAt,
+    players: room.players.length, ready: round.ready.size, playing: round.playing.size,
+    phase: phase(room, now), full: round.full,
+  })
 }
 
 function cancel(room: Room, message: string) {
@@ -96,6 +107,7 @@ export class Game {
     for (const [id, { player, room }] of this.seats) {
       if (now - player.lastSeen > PRESENCE_MS) this.leave(id)
       else if (room.round && !room.round.startAt && now - (room.round.playAt ?? room.round.loadingAt) > LOAD_MS) {
+        logAudio(room, 'timeout', now)
         cancel(room, 'A player couldn’t load Spotify. Try again.')
       }
     }
@@ -141,16 +153,35 @@ export class Game {
         ready: new Set(), playing: new Set(), votes: new Map(),
       }
       room.number++
+      logAudio(room, 'start', now, player)
       room.message = undefined
       return
     }
 
     if (!round || round.result || action.number !== room.number) throw new GameError('Round changed.')
-    if (action.type === 'failed') {
-      if (phase(room, now) !== 'voting') cancel(room, 'A player couldn’t start Spotify Premium. Check playback and try again.')
+    if (action.type === 'audioTrace') {
+      if (typeof action.event !== 'string' ||
+          !playbackReasons.has(action.event) && !/^(muted|fixed-volume|http-[245]\d{2}|paused|hold|retry|resume|mismatch|blocked|resumed)$/.test(action.event)) {
+        throw new GameError('Invalid playback trace.')
+      }
+      logAudio(room, action.event, now, player)
+    } else if (action.type === 'audioIssue') {
+      if (typeof action.reason !== 'string' ||
+          !/^(play-[45]\d{2}|play-network|token|device|playback|park|volume|cue-timeout|play-timeout|authentication_error|initialization_error|account_error)$/.test(action.reason)) {
+        throw new GameError('Invalid playback issue.')
+      }
+      if (!round.startAt) {
+        round.playing.delete(player.id)
+        if (!round.playAt) round.ready.delete(player.id)
+      }
+      logAudio(room, action.reason, now, player)
+    } else if (action.type === 'failed') {
+      logAudio(room, 'cancel', now, player)
+      if (phase(room, now) !== 'voting') cancel(room, 'A player stopped the round.')
     } else if (action.type === 'ready') {
       round.ready.add(player.id)
       if (!round.playAt && round.ready.size === players.length) round.playAt = now + 1800
+      logAudio(room, action.type, now, player)
     } else if (action.type === 'playing') {
       if (!round.playAt || now < round.playAt - 250) throw new GameError('Wait for the other players.')
       round.playing.add(player.id)
@@ -158,6 +189,7 @@ export class Game {
       if (!round.startAt && round.playing.size === players.length) {
         round.startAt = Math.max(round.playAt, now)
       }
+      logAudio(room, action.type, now, player)
     } else if (action.type === 'end') {
       if (players[0] !== player || !round.full || phase(room, now) !== 'listening') {
         throw new GameError('Only the host can end a full song early.')

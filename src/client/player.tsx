@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { CLIP_MS, type Action, type RoomView } from '../shared'
-import { getPremium, type Premium } from './premium'
+import { activatePremium, getPremium, type Premium } from './premium'
 import { Icon } from './icons'
 
 type Props = {
@@ -19,10 +19,20 @@ export function Listening({ room, offset, send }: Props) {
   const tick = useRef(() => {})
   const state = useRef({ room, offset })
   state.current = { room, offset }
+  const [issue, setIssue] = useState('')
+  const [attempt, setAttempt] = useState(0)
   const [blocked, setBlocked] = useState(false)
   const [slow, setSlow] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const { number, startAt, playAt, full, durationMs = CLIP_MS } = room
+
+  // Diagnostics must never supersede a poll or delay a playback action.
+  function trace(event: string) {
+    void fetch('/api/game', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'audioTrace', number, event }),
+    }).catch(() => {})
+  }
 
   useLayoutEffect(() => {
     const track = room.track!
@@ -51,16 +61,19 @@ export function Listening({ room, offset, send }: Props) {
       device.current = null
     }
 
-    function failed() {
+    function failed(reason: string) {
       if (disposed) return
       stop()
-      send({ type: 'failed', number })
+      setBlocked(false)
+      setIssue(reason)
+      send({ type: 'audioIssue', number, reason })
     }
 
     function blocked() {
       if (disposed) return
       clearTimeout(watchdog)
       setBlocked(true)
+      trace('blocked')
     }
 
     function unblocked() {
@@ -72,7 +85,7 @@ export function Listening({ room, offset, send }: Props) {
       if (disposed || started || !cued || !device.current) return
       if (elapsed() >= duration) return stop()
       started = true
-      watchdog = window.setTimeout(failed, 7000)
+      watchdog = window.setTimeout(() => failed('play-timeout'), 7000)
       device.current.play({ blocked, failed, playing() {
         if (disposed) return
         unblocked()
@@ -85,9 +98,10 @@ export function Listening({ room, offset, send }: Props) {
             if (disposed || state.current.room.startAt || !playing) return
             held = true
             cued = started = playing = false
+            trace('hold')
             device.current?.hold()
           }, 1200)
-        }
+        } else trace('resumed')
       } })
     }
 
@@ -96,8 +110,8 @@ export function Listening({ room, offset, send }: Props) {
       unblocked()
       cued = started = playing = false
       device.current = player
-      watchdog = window.setTimeout(failed, 9000)
-      player.cue(track.id, base + elapsed(), { blocked, failed, ready() {
+      watchdog = window.setTimeout(() => failed('cue-timeout'), 9000)
+      player.cue(track.id, base + elapsed(), { trace, blocked, failed, ready() {
         if (disposed) return
         unblocked()
         cued = true
@@ -121,7 +135,7 @@ export function Listening({ room, offset, send }: Props) {
     getPremium().then(player => {
       if (disposed) return
       if (player) cue(player)
-      else failed()
+      else failed('device')
     })
     // Enforce a local cutoff even if a phone loses the room connection.
     const interval = window.setInterval(() => {
@@ -138,7 +152,7 @@ export function Listening({ room, offset, send }: Props) {
       window.removeEventListener('pagehide', stop)
       stop()
     }
-  }, [number])
+  }, [number, attempt])
 
   useEffect(() => tick.current(), [playAt, startAt, offset])
 
@@ -147,8 +161,18 @@ export function Listening({ room, offset, send }: Props) {
     <div class={'vinyl' + (startAt ? ' spinning' : '')} aria-hidden="true"><Icon name="headphones" size={40}/></div>
     <h1>{startAt ? clock(durationMs - elapsed) : 'Headphones on'}</h1>
     {startAt ? <div class="meter"><div style={{ width: Math.max(0, 100 - 100 * elapsed / durationMs) + '%' }} /></div>
-      : !blocked && <p>{playAt ? 'Starting together…' : room.readyCount + ' of ' + room.players.length + ' ready'}</p>}
-    {blocked && <button class="primary" onClick={() => device.current?.retry()}><Icon name="spotify"/>Enable audio</button>}
+      : !blocked && !issue && <p>{room.readyCount} of {room.players.length} {playAt ? 'started' : 'ready'}</p>}
+    {issue && <>
+      <p>Spotify · {issue}</p>
+      <button class="primary" onClick={() => {
+        trace('retry')
+        if (['device', 'token', 'authentication_error', 'initialization_error', 'account_error'].includes(issue)) return location.reload()
+        activatePremium()
+        setIssue('')
+        setAttempt(n => n + 1)
+      }}>Retry audio</button>
+    </>}
+    {blocked && <button class="primary" onClick={() => { trace('retry'); device.current?.retry() }}><Icon name="spotify"/>Enable audio</button>}
     {!startAt && slow && <button class="text-btn" onClick={() => send({ type: 'failed', number })}>Back to room</button>}
     {startAt && full && room.host && <button class="secondary" onClick={() => send({ type: 'end', number })}>Vote now</button>}
   </section>

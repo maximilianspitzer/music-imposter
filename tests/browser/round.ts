@@ -103,7 +103,12 @@ test('four Premium players share the clock after a late phone tap and recover dr
   await expect(second.getByLabel('Music source')).toHaveCount(0)
   await expect(host.getByText('Start round')).toBeVisible()
   await host.screenshot({path:testInfo.outputPath('four.png'),fullPage:true})
+  await second.route('https://api.spotify.com/v1/me/player/play*', route =>
+    route.fulfill({ status: 404, headers: { 'Access-Control-Allow-Origin': '*' } }), { times: 1 })
   await host.getByText('Start round').click()
+  await expect(second.getByText('Spotify · play-404')).toBeVisible()
+  await expect(host.getByText('Headphones on')).toBeVisible()
+  await second.getByText('Retry audio').click()
   await expect(phone.getByText('Enable audio')).toBeVisible({ timeout: 9000 })
   await expect(host.locator('.meter')).toHaveCount(0)
   await expect.poll(() => host.evaluate(() => (window as any).sdk.paused)).toBe(true)

@@ -54,11 +54,12 @@ export function createApi(game: Game, options: ApiOptions) {
       await game.act(user, action, async (source, recent, full) => {
         return pickSongs(await spotifyToken(headers, responseHeaders), source, recent, full)
       })
+      if (action.type === 'audioTrace') return new Response(null, { status: 204 })
       const response = reply()
       await options.save?.()
       return response
     } catch (e) {
-      if (!(e instanceof GameError)) console.error(e)
+      if (!(e instanceof GameError)) console.error('Game action failed')
       return reply(e instanceof GameError ? e.message : 'Something went wrong. Try again.')
     }
   }

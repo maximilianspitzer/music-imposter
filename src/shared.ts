@@ -45,4 +45,13 @@ export type Action =
   | { type: 'start'; source?: Source; full?: boolean }
   | { type: 'leave' }
   | { type: 'ready' | 'playing' | 'failed' | 'end'; number: number }
+  | { type: 'audioTrace'; number: number; event: string }
+  | { type: 'audioIssue'; number: number; reason: string }
   | { type: 'vote'; number: number; target: string }
+
+// Never forward free-form Spotify errors, track details or device identifiers.
+export const playbackReasons = new Set([
+  'NO_ACTIVE_DEVICE', 'DEVICE_NOT_FOUND', 'PREMIUM_REQUIRED', 'RESTRICTION_VIOLATED',
+  'DEVICE_NOT_CONTROLLABLE', 'DEVICE_NOT_SUPPORTED', 'REMOTE_CONTROL_DISALLOW',
+  'CONTEXT_DISALLOW', 'TRACK_NOT_PLAYABLE', 'NOT_AVAILABLE_IN_MARKET', 'RATE_LIMITED',
+])

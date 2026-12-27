@@ -161,5 +161,20 @@ test('the lobby needs no library and only the host chooses a source', async () =
   })
   expect(view(1).track).not.toHaveProperty('title')
   await send(2, { type: 'failed', number: 1 })
-  expect(view(0).message).toContain('Premium')
+  expect(view(0).message).toContain('stopped the round')
+})
+
+test('a failed phone can retry without releasing the clock or logging arbitrary data', async () => {
+  const { send, view } = await lobby()
+  await send(0, { type: 'start' })
+  for (let i = 0; i < 3; i++) await send(i, { type: 'ready', number: 1 })
+  const at = view(0).playAt!
+  await send(0, { type: 'playing', number: 1 }, at)
+  await send(0, { type: 'audioIssue', number: 1, reason: 'park' }, at + 1200)
+  for (const i of [1, 2]) await send(i, { type: 'playing', number: 1 }, at + 1400)
+  expect(view(1).readyCount).toBe(2)
+  expect(view(1).startAt).toBeUndefined()
+  await expect(send(0, { type: 'audioTrace', number: 1, event: 'arbitrary text' })).rejects.toThrow('Invalid playback trace')
+  await send(0, { type: 'playing', number: 1 }, at + 2200)
+  expect(view(1).startAt).toBe(at + 2200)
 })
