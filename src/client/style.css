@@ -120,6 +120,7 @@ h1, h2, .copy strong {
 .actions, form { gap: 14px }
 input { background: #fffdf6; width: 142px; text-align: center; letter-spacing: .15em; font-weight: 900; text-transform: uppercase; padding: 10px }
 .error { margin-top: 20px; font-size: 16px; max-width: 350px; font-weight: 700; color: #9d2c10 }
+.home [role="alert"] { max-width: 350px; margin-bottom: 20px; text-wrap: balance }
 .panel { max-width: 460px; gap: 18px }
 .panel p:not(.eyebrow) { text-wrap: balance; overflow-wrap: anywhere }
 .eyebrow { font-weight: 850; text-transform: uppercase; letter-spacing: .13em; font-size: 14px }
@@ -157,8 +158,6 @@ button.player:disabled:not(.picked) { opacity: .65 }
 .song span { flex: 1; overflow-wrap: anywhere }
 .song small { display: block }
 .song svg:last-child { transform: rotate(-45deg) }
-.embed { width: 100%; min-height: 152px }
-.embed iframe { display: block; border: 0; border-radius: 12px; width: 100% }
 .meter { height: 14px; width: 100%; border: 2px solid; border-radius: 16px; overflow: hidden; margin: 12px 0 }
 .meter div { height: 100%; background: var(--green) }
 dialog {
@@ -208,3 +207,57 @@ summary { font-weight: 800 }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important }
 }
+.settings {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.settings select {
+  min-width: 0;
+  border: 2px solid var(--ink);
+  color: var(--ink);
+  border-radius: 14px;
+  background: #fffdf6;
+  padding: 10px 24px 10px 12px;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2313110e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
+  background-position: right 8px center;
+  background-size: 16px;
+  background-repeat: no-repeat;
+  font: inherit;
+  font-weight: 750;
+  font-size: 16px;
+  cursor: pointer;
+}
+@media (max-width: 395px) {
+  .settings { grid-template-columns: 1fr }
+}
+.vinyl {
+  position: relative;
+  aspect-ratio: 1;
+  width: min(226px, 30svh, 58vw);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  margin-block: 8px;
+  background: var(--ink);
+  box-shadow: 0 5px 0 #0002;
+}
+.vinyl::before, .vinyl::after {
+  content: '';
+  position: absolute;
+  border-radius: inherit;
+  inset: 3%;
+  background: repeating-radial-gradient(circle, #fff2 0 1px, transparent 2px 6px),
+    conic-gradient(from 25deg, transparent 10%, #fff3 16%, transparent 25% 60%, #fff3 66%, transparent 75%);
+}
+.vinyl::after { inset: 29%; background: var(--green) }
+.vinyl svg { z-index: 1 }
+.listening h1 { font-variant-numeric: tabular-nums }
+.listening .meter { max-width: 310px; margin: 0 }
+@media (prefers-reduced-motion: no-preference) {
+  .spinning::before { animation: spin 3s linear infinite }
+}
+@keyframes spin { to { transform: rotate(360deg) } }

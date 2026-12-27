@@ -15,10 +15,16 @@ globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: Request
   if (url.pathname === '/v1/me') {
     return Response.json({ id, account_id: id, display_name: id, images: [] })
   }
+  const songs = ['Night Drive', 'Sidewalk Shuffle'].map((name, i) => ({
+    id: 'song' + i, name, duration_ms: 180000 + 3000 * i, artists: [{ name: 'Test band ' + i }],
+  }))
   if (url.pathname === '/v1/me/tracks' && id) {
-    return Response.json({ items: ['Night Drive', 'Sidewalk Shuffle'].map((name, i) => ({
-      track: { id: 'song' + i, name, duration_ms: 30000, artists: [{ name: 'Test band' }] },
-    })) })
+    return Response.json({ items: songs.map(track => ({ track })) })
+  }
+  if (url.pathname === '/v1/search' && id) {
+    const genre = url.searchParams.get('q')?.slice(6)
+    const index = ['metal', 'techno', 'dubstep', 'reggae', 'punk'].includes(genre || '') ? 1 : 0
+    return Response.json({ tracks: { items: [songs[index]] } })
   }
   throw Error('Unexpected request to ' + url.origin + url.pathname)
 }, { preconnect: fetch.preconnect })

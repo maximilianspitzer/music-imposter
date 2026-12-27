@@ -1,4 +1,5 @@
 import { randomInt } from 'node:crypto'
+import { isSource, type Source } from '../genres'
 import { CLIP_MS, CODE_LENGTH, MIN_PLAYERS, type Action, type Player, type RoomView, type Track } from '../shared'
 
 export class GameError extends Error {}
@@ -10,21 +11,28 @@ type Round = {
   odd: Track
   loadingAt: number
   ready: Set<string>
+  playing: Set<string>
+  full: boolean
+  playAt?: number
   startAt?: number
+  durationMs: number
+  ended?: boolean
   votes: Map<string, string>
   result?: RoomView['result']
 }
 type Room = {
   code: string
   players: Member[]
-  tracks?: Track[]
+  recent?: string[]
   number: number
   round?: Round
   message?: string
 }
 
+type SelectSongs = (source: Source, recent: string[], full: boolean) => Promise<{ common: Track; odd: Track }>
+
 const PRESENCE_MS = 35_000
-const LOAD_MS = 25_000
+const LOAD_MS = 45_000
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
 const pick = <T>(list: T[]) => list[randomInt(list.length)]
 const publicPlayer = ({ id, name }: Member): Player => ({ id, name })
@@ -34,7 +42,7 @@ function phase(room: Room, now: number): RoomView['phase'] {
   if (!round) return 'lobby'
   if (round.result) return 'results'
   if (!round.startAt) return 'loading'
-  return now < round.startAt + CLIP_MS ? 'listening' : 'voting'
+  return !round.ended && now < round.startAt + round.durationMs ? 'listening' : 'voting'
 }
 
 function cancel(room: Room, message: string) {
@@ -78,7 +86,6 @@ export class Game {
     if (!seat) return
     const { room, player } = seat
     this.seats.delete(id)
-    if (room.players[0] === player) room.tracks = undefined
     room.players.splice(room.players.indexOf(player), 1)
     if (!room.players.length) this.rooms.delete(room.code)
     else if (room.round?.result) room.round = undefined
@@ -88,13 +95,13 @@ export class Game {
   sweep(now = Date.now()) {
     for (const [id, { player, room }] of this.seats) {
       if (now - player.lastSeen > PRESENCE_MS) this.leave(id)
-      else if (room.round && !room.round.startAt && now - room.round.loadingAt > LOAD_MS) {
+      else if (room.round && !room.round.startAt && now - (room.round.playAt ?? room.round.loadingAt) > LOAD_MS) {
         cancel(room, 'A player couldn’t load Spotify. Try again.')
       }
     }
   }
 
-  async act(user: Player, action: Action, getTracks: () => Promise<Track[]>, now = Date.now()) {
+  async act(user: Player, action: Action, select: SelectSongs, now = Date.now()) {
     const seat = this.seats.get(user.id)
     if (action.type === 'leave') return this.leave(user.id)
     if (action.type === 'create' || action.type === 'join') {
@@ -104,14 +111,11 @@ export class Game {
         if (!room) throw new GameError('Room not found. Check the code.')
         return this.join(user, room, now)
       }
-      // Check the host's library before asking friends to join.
-      const tracks = await getTracks()
-      if (this.seats.has(user.id)) throw new GameError('Leave your current room first.')
       let code: string
       do {
         code = Array.from({ length: CODE_LENGTH }, () => ALPHABET[randomInt(ALPHABET.length)]).join('')
       } while (this.rooms.has(code))
-      const room: Room = { code, players: [], number: 0, tracks }
+      const room: Room = { code, players: [], number: 0 }
       this.rooms.set(code, room)
       return this.join(user, room, now)
     }
@@ -123,18 +127,18 @@ export class Game {
       if (players[0] !== player) throw new GameError('Only the host can start.')
       if (players.length < MIN_PLAYERS) throw new GameError('You need three players.')
       if (round && !round.result) throw new GameError('Round already started.')
-      const tracks = room.tracks ?? await getTracks()
+      const { source = 'mix', full = false } = action
+      if (!isSource(source) || typeof full !== 'boolean') throw new GameError('Choose a music source and length.')
+      const { common, odd } = await select(source, room.recent ?? [], full)
       // The room may have changed while Spotify was responding.
       if (players[0] !== player || room.round !== round || players.length < MIN_PLAYERS) {
         throw new GameError('The room changed. Try again.')
       }
-      const fresh = tracks.filter(t => t.id !== round?.common.id && t.id !== round?.odd.id)
-      room.tracks = tracks
-      const pool = fresh.length >= 2 ? fresh : tracks
-      const common = pick(pool)
-      const odd = pick(pool.filter(t => t.id !== common.id))
+      room.recent = [...(room.recent ?? []), common.id, odd.id].slice(-10)
       room.round = {
-        common, odd, imposter: pick(players), loadingAt: now, ready: new Set(), votes: new Map(),
+        common, odd, imposter: pick(players), loadingAt: now, full,
+        durationMs: full ? Math.max(common.durationMs, odd.durationMs) : CLIP_MS,
+        ready: new Set(), playing: new Set(), votes: new Map(),
       }
       room.number++
       room.message = undefined
@@ -143,10 +147,22 @@ export class Game {
 
     if (!round || round.result || action.number !== room.number) throw new GameError('Round changed.')
     if (action.type === 'failed') {
-      if (phase(room, now) !== 'voting') cancel(room, 'A player couldn’t load Spotify. Try again.')
+      if (phase(room, now) !== 'voting') cancel(room, 'A player couldn’t start Spotify Premium. Check playback and try again.')
     } else if (action.type === 'ready') {
       round.ready.add(player.id)
-      if (!round.startAt && round.ready.size === players.length) round.startAt = now + 1800
+      if (!round.playAt && round.ready.size === players.length) round.playAt = now + 1800
+    } else if (action.type === 'playing') {
+      if (!round.playAt || now < round.playAt - 250) throw new GameError('Wait for the other players.')
+      round.playing.add(player.id)
+      // One clock for both tracks. Slow autoplay must not eat into anyone's turn.
+      if (!round.startAt && round.playing.size === players.length) {
+        round.startAt = Math.max(round.playAt, now)
+      }
+    } else if (action.type === 'end') {
+      if (players[0] !== player || !round.full || phase(room, now) !== 'listening') {
+        throw new GameError('Only the host can end a full song early.')
+      }
+      round.ended = true
     } else if (action.type === 'vote') {
       if (phase(room, now) !== 'voting') throw new GameError('Voting hasn’t started.')
       if (round.votes.has(player.id)) throw new GameError('You already voted.')
@@ -180,8 +196,12 @@ export class Game {
         view.votes = round.votes.size
         view.myVote = round.votes.get(player.id)
       } else {
-        view.track = player === round.imposter ? round.odd : round.common
-        view.readyCount = round.ready.size
+        const { id, durationMs } = player === round.imposter ? round.odd : round.common
+        view.track = { id, durationMs }
+        view.full = round.full
+        view.durationMs = round.durationMs
+        view.readyCount = round.playAt ? round.playing.size : round.ready.size
+        view.playAt = round.playAt
         view.startAt = round.startAt
       }
     }

@@ -1,13 +1,16 @@
 # Music Imposter
 
-A party game for three or more people. Each player connects Spotify in their own browser. No game accounts.
+A party game for three or more people. Each player connects a separate Spotify Premium account in their own browser. No game accounts.
 
 ## Play
 
-1. Add friends by Spotify email in [User Management](https://developer.spotify.com/dashboard/907228c76a504f28a7dfed595c9325eb/users). The game page is public. Spotify restricts access to the app’s approved players.
-2. Open [Music Imposter](https://music-imposter.mxsp.workers.dev), choose **Connect with Spotify** and **Create room**. The host needs at least two distinct playable tracks in their 50 most recent Liked Songs.
+1. Add friends by full name and exact Spotify email in [User Management](https://developer.spotify.com/dashboard/907228c76a504f28a7dfed595c9325eb/users). The game page is public. Spotify restricts access to the app’s approved players.
+2. Open [Music Imposter](https://music-imposter.mxsp.workers.dev), choose **Connect with Spotify** and **Create room**. The buttons appear once Spotify has connected to this browser.
 3. Tap the room code to copy an invitation. Friends open the link, connect and tap **Join**. Use headphones and keep the game open.
-4. Start the round. One player hears a different song. After 30 seconds give clues, then vote. The imposter escapes unless they alone have the most votes.
+4. Pick **Genre mix**, a specific pair of genres, or **Liked Songs**. The host taps **Start round** once for everyone. One player hears a different song. Leave the game in the foreground. If your browser blocks sound, tap **Enable audio**.
+5. Give clues without naming the song, then vote. The imposter escapes unless they alone have the most votes.
+
+Rounds last 30 seconds by default, using an excerpt from a full Spotify stream. **Full songs** plays from the beginning and opens voting when the longer track ends. The host can tap **Vote now** to end a full round early.
 
 The host can start the next round immediately. Refreshing keeps your seat. If someone leaves during a round, everyone returns to the lobby. The next player becomes host when the host leaves.
 
@@ -37,16 +40,20 @@ This Mac has an ignored `.env` and local certificate. To set up another machine,
 
 ## Spotify and session behavior
 
-The only requested scope is `user-library-read`. The game reads the host’s Liked Songs when they create a room or take over as host and start a round. Players see Spotify display names and their own assigned track. Only the reveal shows both songs and vote totals.
+The [Web Playback SDK](https://developer.spotify.com/personal/documentation/web-playback-sdk) creates a local Spotify Connect device. Each browser uses its own account. Starting a round can interrupt that account’s playback on another device. No widget, audio relay or stored recordings are involved. The game shows the same record on every phone. Spotify’s own app and OS controls may still identify the song.
 
-Spotify’s [Personal API](https://developer.spotify.com/personal/documentation/web-api/reference/get-users-saved-tracks) does not document raw preview URLs. The [Spotify Embed](https://developer.spotify.com/documentation/embeds/references/iframe-api) handles playback on each device. Spotify decides whether to serve a preview or a full track. The game waits for all players to load, then runs one 30-second listening window. If autoplay is blocked, tap play in the embed. A late start or refresh leaves less listening time. Audio never passes through the game server.
+**Timing.** Joining or creating a room activates the browser player. Where supported, the SDK silently cues the assigned song. On devices without local SDK volume control, playback waits until the shared launch time. The server waits for all players to report playback before starting the timer. Early players pause if another phone needs time to start. Clients use low-latency clock samples, correct drift above half a second and stop at the room deadline. Bluetooth, network buffering and browser restrictions can still affect audible sync.
+
+**Music.** Genre mix chooses two contrasting styles, randomly assigns one to the imposter and avoids shared artists. Liked Songs draws from the host’s 50 latest likes and favors different artists and release eras. The game prefers fresh tracks and similar durations for full songs. Each browser receives only its own track ID and duration during listening. The reveal includes both song titles, artists and vote counts.
+
+**Permissions.** Spotify sign-in requests `streaming`, `user-read-private` and `user-read-email` for the [SDK](https://developer.spotify.com/personal/documentation/web-playback-sdk/howtos/web-app-player), `user-modify-playback-state` to target the browser device, and `user-library-read` for Liked Songs. The app uses the Spotify account ID for identity. The authenticated, same-origin token endpoint only returns the current player’s access token to the SDK. It never returns the refresh token.
 
 Better Auth uses encrypted browser cookies. Sessions last up to eight hours. Restarting the local Bun server also ends its sessions. Leave the room and tap your name to disconnect. You can also [revoke Spotify access](https://www.spotify.com/account/apps/). Inactive seats expire after roughly 35 seconds.
 
 ## Checks
 
 - `bun run check` checks TypeScript.
-- `bun test` checks the room rules and timing.
-- `bun run test:browser` runs a full round in three isolated Chrome sessions with mock Spotify responses and two original Sound test clips. It requires Chrome and takes about 40 seconds.
+- `bun test` checks the room rules, timing, song selection and Premium player controls.
+- `bun run test:browser` uses isolated Chrome sessions with a mock Spotify SDK and two original Sound test clips. It covers host-started playback, voting, a four-player full-song round with a late gesture, drift correction, a Free account and token isolation. It requires Chrome and takes about a minute.
 
 [Artwork and generation prompt](docs/mascot.md)

@@ -8,7 +8,7 @@
     "check": "tsc --noEmit && tsc -p tsconfig.worker.json",
     "test": "bun test",
     "test:browser": "playwright test",
-    "build:client": "bun build src/client/index.html --outdir dist/client --minify",
+    "build:client": "rm -rf dist/client && bun build src/client/index.html --outdir dist/client --minify",
     "deploy": "cf deploy"
   },
   "dependencies": {

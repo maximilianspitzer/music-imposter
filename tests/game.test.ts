@@ -2,7 +2,11 @@ import { test, expect } from 'bun:test'
 import { Game } from '../src/server/game'
 import type { Action } from '../src/shared'
 
-const tracks = async () => ['A', 'B', 'C', 'D'].map(id => ({ id, title: 'Track ' + id, artist: 'Band' }))
+const tracks = async (_source: string, recent: string[]) => {
+  const song = (id: string, durationMs: number) => ({ id, title: 'Track ' + id, artist: 'Band', durationMs })
+  const [a, b] = ['A', 'B', 'C', 'D'].filter(id => !recent.includes(id))
+  return { common: song(a, 180000), odd: song(b, 185000) }
+}
 const users = ['Jay', 'Kim', 'Ali', 'Kim', 'Flo'].map((name, i) => ({ name, id: 'private-' + i }))
 
 async function lobby(size = 3) {
@@ -13,10 +17,12 @@ async function lobby(size = 3) {
   const code = view(0).code
   for (let i = 1; i < size; i++) await send(i, { type: 'join', code })
   const ids = view(0).players.map(p => p.id)
-  const ready = async () => {
-    await send(0, { type: 'start' })
+  const ready = async (full = false) => {
+    await send(0, { type: 'start', full })
     for (let i = 0; i < size; i++) await send(i, { type: 'ready', number: view(i).number })
-    return view(0).startAt! + 30_000
+    const play = view(0).playAt!
+    for (let i = 0; i < size; i++) await send(i, { type: 'playing', number: view(i).number }, play)
+    return view(0).startAt! + view(0).durationMs!
   }
   return { game, send, view, code, ids, ready }
 }
@@ -51,7 +57,15 @@ test('one distinct song, private identities, simultaneous clock only after all p
     await send(i, { type: 'ready', number: 1 }, 500)
     await send(i, { type: 'ready', number: 1 }, 550)
   }
+  const play = view(0).playAt!
+  expect(play).toBe(2300)
+  await expect(send(2, { type: 'playing', number: 1 }, 600)).rejects.toThrow('Wait')
+  for (let i = 0; i < 4; i++) await send(i, { type: 'playing', number: 1 }, play)
+  expect(view(1, play + 6000).startAt).toBeUndefined()
+  await send(4, { type: 'playing', number: 1 }, play + 6500)
+  await send(4, { type: 'playing', number: 1 }, play + 7000)
   const start = view(0).startAt!
+  expect(start).toBe(play + 6500)
   for (let i = 0; i < 5; i++) {
     expect(view(i).startAt).toBe(start)
     expect(view(i, start + 29999).phase).toBe('listening')
@@ -87,7 +101,8 @@ test('private ballots lock, ties favor the imposter, next round is fresh', async
 test('load failures, stale players and empty rooms recover', async () => {
   const { game, send, view, code } = await lobby()
   await send(0, { type: 'start' })
-  game.sweep(26000)
+  for (let i = 0; i < 3; i++) view(i, 30000)
+  game.sweep(46000)
   expect(view(0).phase).toBe('lobby')
   await send(0, { type: 'start' })
   await send(2, { type: 'failed', number: 2 })
@@ -120,4 +135,31 @@ test('a Worker restart preserves the round, votes and host identity until the ro
   expect(voting.view(users[1].id, end)?.votes).toBe(1)
   voting.sweep(end + 36_000)
   expect(voting.snapshot()).toBeUndefined()
+})
+
+test('full songs share the longer deadline, and only the host can move to voting early', async () => {
+  const { ready, view, send } = await lobby(4)
+  const end = await ready(true)
+  for (let i = 0; i < 4; i++) {
+    expect(view(i).durationMs).toBe(185000)
+    expect(view(i, end - 1).phase).toBe('listening')
+    expect(view(i, end).phase).toBe('voting')
+  }
+  await expect(send(1, { type: 'end', number: 1 }, 50000)).rejects.toThrow('host')
+  await send(0, { type: 'end', number: 1 }, 50000)
+  expect(view(3, 50001).phase).toBe('voting')
+})
+
+test('the lobby needs no library and only the host chooses a source', async () => {
+  const { game, send, view } = await lobby(4)
+  await expect(send(1, { type: 'start', source: 'liked' })).rejects.toThrow('host')
+  await expect(send(0, { type: 'start', source: 'invalid' } as unknown as Action)).rejects.toThrow('source')
+  await game.act(users[0], { type: 'start', source: 'metal', full: true }, async (source, recent, full) => {
+    expect(source).toBe('metal')
+    expect(full).toBe(true)
+    return tracks(source, recent)
+  })
+  expect(view(1).track).not.toHaveProperty('title')
+  await send(2, { type: 'failed', number: 1 })
+  expect(view(0).message).toContain('Premium')
 })

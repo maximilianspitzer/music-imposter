@@ -1,9 +1,11 @@
+import type { Source } from './genres'
+
 export const CLIP_MS = 30_000
 export const CODE_LENGTH = 4
 export const MIN_PLAYERS = 3
 
 export type Player = { id: string; name: string }
-export type Track = { id: string; title: string; artist: string }
+export type Track = { id: string; title: string; artist: string; durationMs: number }
 export type Phase = 'lobby' | 'loading' | 'listening' | 'voting' | 'results'
 export type RoomView = {
   code: string
@@ -14,8 +16,11 @@ export type RoomView = {
   number: number
   message?: string
   readyCount?: number
-  track?: Track
+  track?: Pick<Track, 'id' | 'durationMs'>
+  full?: boolean
+  playAt?: number
   startAt?: number
+  durationMs?: number
   votes?: number
   myVote?: string
   result?: {
@@ -37,7 +42,7 @@ export type Snapshot = {
 export type Action =
   | { type: 'create' }
   | { type: 'join'; code: string }
-  | { type: 'start' }
+  | { type: 'start'; source?: Source; full?: boolean }
   | { type: 'leave' }
-  | { type: 'ready' | 'failed'; number: number }
+  | { type: 'ready' | 'playing' | 'failed' | 'end'; number: number }
   | { type: 'vote'; number: number; target: string }

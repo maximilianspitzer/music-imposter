@@ -1,6 +1,8 @@
 import { render } from 'preact'
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
-import { CLIP_MS, CODE_LENGTH, MIN_PLAYERS, type Action, type RoomView, type Snapshot, type Track } from '../shared'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { SOURCES, type Source } from '../genres'
+import { activatePremium, preparePremium, disconnectPremium, type Connection } from './premium'
+import { CODE_LENGTH, MIN_PLAYERS, type Action, type RoomView, type Snapshot, type Track } from '../shared'
 import { Icon } from './icons'
 import { Listening } from './player'
 import mascot from './mascot.webp'
@@ -16,11 +18,21 @@ function useGame() {
   const [error, setError] = useState(params.has('error') ? 'Couldn’t connect. Check your Spotify app access.' : '')
   const [retries, setRetries] = useState(0)
   const [busy, setBusy] = useState(false)
+  const [device, setDevice] = useState<Connection>('connecting')
   const [offset, setOffset] = useState(0)
   const latest = useRef(0)
+  const samples = useRef<{ rtt: number; offset: number }[]>([])
+  useLayoutEffect(() => {
+    if (!game?.name) return
+    const timer = setTimeout(() => setDevice('unavailable'), 12000)
+    preparePremium(status => { clearTimeout(timer); setDevice(status) })
+    return () => { clearTimeout(timer); disconnectPremium() }
+  }, [game?.name])
   const send = useCallback(async (action?: Action) => {
     const sequence = ++latest.current
     if (action) {
+      // Unlock sound inside the original tap, before any network requests.
+      if (['create', 'join', 'start', 'vote'].includes(action.type)) activatePremium()
       setBusy(true)
       setError('')
     }
@@ -34,7 +46,12 @@ function useGame() {
       if (sequence !== latest.current) return
       setGame(data)
       setRetries(0)
-      setOffset(data.now - (before + Date.now()) / 2)
+      // A slow Spotify lookup isn't a clock sample. Favor low-latency polls.
+      if (!action || !samples.current.length) {
+        const rtt = Date.now() - before
+        samples.current = [...samples.current.slice(-9), { rtt, offset: data.now - before - rtt / 2 }]
+        setOffset(samples.current.reduce((a, b) => a.rtt < b.rtt ? a : b).offset)
+      }
       if (data.error) setError(data.error)
       else if (action) setError('')
       if (data.room && location.search) history.replaceState(null, '', '/')
@@ -48,9 +65,10 @@ function useGame() {
   useEffect(() => {
     if (busy) return
     if (game && !game.room && !retries) return
-    const start = game?.room?.startAt
-    const untilVote = start ? start + CLIP_MS - Date.now() - offset + 20 : 800
-    const delay = retries ? 1500 : !game ? 0 : Math.max(50, Math.min(800, untilVote))
+    const room = game?.room
+    const next = room?.phase === 'loading' ? 250 : 800
+    const untilVote = room?.startAt ? room.startAt + room.durationMs! - Date.now() - offset + 20 : next
+    const delay = retries ? 1500 : !game ? 0 : Math.max(50, Math.min(next, untilVote))
     const timer = setTimeout(() => send(), delay)
     return () => clearTimeout(timer)
   }, [game, busy, retries, offset, send])
@@ -82,11 +100,13 @@ function useGame() {
       setError('Couldn’t disconnect. Try again.')
     }
   }
-  return { game, busy, error: retries ? 'Connection lost. Trying again…' : error, offset, connect, disconnect, send }
+  return { game, busy, device, error: retries ? 'Connection lost. Trying again…' : error, offset, connect, disconnect, send }
 }
 
 type Actions = { send: (action: Action) => void; busy: boolean }
-function Home({ connected, connect, send, busy }: Actions & { connected: boolean; connect: () => void }) {
+function Home({ connected, connect, send, busy, device }: Actions & {
+  connected: boolean; connect: () => void; device: Connection
+}) {
   const [joining, setJoining] = useState(!!invite && !!location.search)
   const [code, setCode] = useState(invite || '')
   return <section class="home">
@@ -97,6 +117,12 @@ function Home({ connected, connect, send, busy }: Actions & { connected: boolean
       <button class="primary connect" disabled={busy} onClick={connect}>
         <Icon name="spotify" size={27} /> Connect with Spotify
       </button> :
+      device === 'connecting' ? <p role="status">Connecting to Spotify…</p> :
+      device === 'free' ? <p role="alert">You need Spotify Premium to play.</p> :
+      device === 'unavailable' ? <>
+        <p role="alert">Spotify couldn’t start. Check that your browser allows protected content.</p>
+        <button class="secondary" onClick={() => location.reload()}>Try again</button>
+      </> :
       joining ? <form onSubmit={event => {
         event.preventDefault()
         send({ type: 'join', code })
@@ -115,7 +141,7 @@ function Home({ connected, connect, send, busy }: Actions & { connected: boolean
       </div>}
     <div class="facts">
       <span><Icon name="users" size={18}/>3+ players</span>
-      <span><Icon name="clock" size={18}/>30 sec</span>
+      <span><Icon name="spotify" size={18}/>Premium</span>
       <span><Icon name="headphones" size={18}/>Headphones</span>
     </div>
   </section>
@@ -143,7 +169,11 @@ function Song({ label, track }: { label: string; track: Track }) {
   </a>
 }
 
-function Room({ room, send, busy, inviteOrigin }: Actions & { room: RoomView; inviteOrigin: string }) {
+type Settings = { source: Source; full: boolean }
+
+function Room({ room, send, busy, inviteOrigin, settings, change }: Actions & {
+  room: RoomView; inviteOrigin: string; settings: Settings; change: (settings: Settings) => void
+}) {
   const { phase, host, number, players, me, myVote, result } = room
   const voting = phase === 'voting'
   const missing = MIN_PLAYERS - players.length
@@ -184,17 +214,29 @@ function Room({ room, send, busy, inviteOrigin }: Actions & { room: RoomView; in
       <Song label="Everyone else" track={result.common}/>
       <Song label="Imposter" track={result.odd}/>
     </div>}
+    {host && !voting && <div class="settings">
+      <select aria-label="Music source" value={settings.source} disabled={busy}
+        onChange={e => change({ ...settings, source: e.currentTarget.value as Source })}>
+        {Object.entries(SOURCES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+      </select>
+      <select aria-label="Round length" value={settings.full ? 'full' : 'clip'} disabled={busy}
+        onChange={e => change({ ...settings, full: e.currentTarget.value === 'full' })}>
+        <option value="clip">30 seconds</option>
+        <option value="full">Full songs</option>
+      </select>
+    </div>}
     {room.message && <p role="status">{room.message}</p>}
     {!voting && (missing > 0 ? <p>Waiting for {missing} more {missing === 1 ? 'player' : 'players'}…</p>
-      : host ? <button class="primary" disabled={busy} onClick={() => send({ type: 'start' })}>
+      : host ? <button class="primary" disabled={busy} onClick={() => send({ type: 'start', ...settings })}>
         {busy ? 'Loading…' : result ? 'Next round' : 'Start round'}<Icon name="arrow"/>
       </button> : <p>Waiting for the host…</p>)}
   </section>
 }
 
 function App() {
-  const { game, error, busy, offset, send, connect, disconnect } = useGame()
+  const { game, error, busy, device, offset, send, connect, disconnect } = useGame()
   const help = useRef<HTMLDialogElement>(null)
+  const [settings, change] = useState<Settings>({ source: 'mix', full: false })
   const room = game?.room
   return <>
     <header>
@@ -205,9 +247,9 @@ function App() {
       <button class="text-btn help" onClick={() => help.current?.showModal()}><Icon name="help" size={21}/>How to play</button>
     </header>
 
-    {!room ? <Home connected={!!game?.name} connect={connect} send={send} busy={busy}/> :
+    {!room ? <Home device={device} connected={!!game?.name} connect={connect} send={send} busy={busy}/> :
       room.track ? <Listening key={room.number} room={room} send={send} offset={offset}/> :
-      <Room room={room} send={send} busy={busy} inviteOrigin={game.inviteOrigin}/>}
+      <Room room={room} send={send} busy={busy} inviteOrigin={game.inviteOrigin} settings={settings} change={change}/>}
     {error && <p role="alert" class="error">{error}</p>}
 
     <dialog ref={help} aria-labelledby="help-title" onClick={e => { if (e.target === e.currentTarget) help.current?.close() }}>
@@ -215,13 +257,14 @@ function App() {
         <button class="icon close" aria-label="Close" onClick={() => help.current?.close()}><Icon name="close"/></button>
         <h2 id="help-title">How to play</h2>
         <ol>
-          <li>Connect Spotify and share your room code with at least two friends.</li>
-          <li>Put on headphones. Everyone hears 30 seconds from the host’s Liked Songs. One person gets a different track.</li>
+          <li>Connect Spotify Premium and share the room code with at least two friends.</li>
+          <li>Put on headphones. The host starts the music for everyone. One person hears a different song.</li>
           <li>Give clues without naming the song. Vote for the imposter. They escape on a tie.</li>
         </ol>
         <details>
           <summary>Privacy</summary>
-          <p>Players see your Spotify name. When you host, the game picks tracks from your 50 most recent likes. The room sees both songs after voting.</p>
+          <p>Players see your Spotify name and both songs after voting. Liked Songs draws from the host’s 50 most recent likes.</p>
+          <p>Music plays through your Spotify account in this browser and may interrupt another device.</p>
           <p>Your session lasts up to eight hours. Leave the room and tap your name to disconnect. You can also <a href="https://www.spotify.com/account/apps/" target="_blank" rel="noreferrer">remove Spotify access</a>.</p>
         </details>
       </article>
