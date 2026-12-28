@@ -19,6 +19,7 @@ export function Listening({ room, offset, send }: Props) {
   const tick = useRef(() => {})
   const state = useRef({ room, offset })
   state.current = { room, offset }
+  const [detail, setDetail] = useState('')
   const [issue, setIssue] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [blocked, setBlocked] = useState(false)
@@ -61,10 +62,11 @@ export function Listening({ room, offset, send }: Props) {
       device.current = null
     }
 
-    function failed(reason: string) {
+    function failed(reason: string, message?: string) {
       if (disposed) return
       stop()
       setBlocked(false)
+      setDetail(room.players.length === 1 ? message ?? '' : '')
       setIssue(reason)
       send({ type: 'audioIssue', number, reason })
     }
@@ -90,7 +92,7 @@ export function Listening({ room, offset, send }: Props) {
         if (disposed) return
         unblocked()
         playing = true
-        nextSync = 0
+        nextSync = elapsed() + 1500
         if (!state.current.room.startAt) {
           send({ type: 'playing', number })
           // Don't let an early phone keep playing while another needs a tap.
@@ -144,7 +146,7 @@ export function Listening({ room, offset, send }: Props) {
       setElapsed(time)
       if (disposed || !playing || time < nextSync || time >= duration) return
       device.current?.sync(base + time)
-      nextSync = time + (nextSync === 0 ? 1500 : 5000)
+      nextSync = time + 5000
     }, 100)
     window.addEventListener('pagehide', stop)
     return () => {
@@ -164,6 +166,7 @@ export function Listening({ room, offset, send }: Props) {
       : !blocked && !issue && <p>{room.readyCount} of {room.players.length} {playAt ? 'started' : 'ready'}</p>}
     {issue && <>
       <p>Spotify · {issue}</p>
+      {detail && <p style={{ overflowWrap: 'anywhere' }}>{detail}</p>}
       <button class="primary" onClick={() => {
         trace('retry')
         if (['play-404', 'transfer-404', 'device', 'token', 'authentication_error', 'initialization_error', 'account_error'].includes(issue)) return location.reload()

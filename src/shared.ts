@@ -41,6 +41,7 @@ export type Snapshot = {
 }
 export type Action =
   | { type: 'create' }
+  | { type: 'test' }
   | { type: 'join'; code: string }
   | { type: 'start'; source?: Source; full?: boolean }
   | { type: 'leave' }

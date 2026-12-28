@@ -180,3 +180,26 @@ test('a failed phone can retry without releasing the clock or logging arbitrary 
   await send(0, { type: 'playing', number: 1 }, at + 2200)
   expect(view(1).startAt).toBe(at + 2200)
 })
+
+test('solo playback uses the round clock, rejects joins and skips voting', async () => {
+  const game = new Game()
+  const send = (action: Action, now = 0) => game.act(users[0], action, tracks, now)
+  await send({ type: 'test' })
+  const room = game.view(users[0].id, 0)!
+  expect(room.phase).toBe('loading')
+  expect(room.track).toBeDefined()
+  expect(room.durationMs).toBe(30000)
+  await expect(game.act(users[1], { type: 'join', code: room.code }, tracks, 0)).rejects.toThrow('not found')
+  await expect(send({ type: 'start' })).rejects.toThrow('three')
+  await send({ type: 'ready', number: 1 })
+  const at = game.view(users[0].id, 0)!.playAt!
+  await send({ type: 'playing', number: 1 }, at)
+  expect(game.view(users[0].id, at + 29999)?.phase).toBe('listening')
+  expect(game.view(users[0].id, at + 30000)).toBeUndefined()
+  expect(game.snapshot()).toBeUndefined()
+  await send({ type: 'test' })
+  await send({ type: 'cancel', number: 1 })
+  expect(game.snapshot()).toBeUndefined()
+  await send({ type: 'create' })
+  await expect(send({ type: 'test' })).rejects.toThrow('Leave')
+})

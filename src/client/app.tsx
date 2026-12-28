@@ -9,6 +9,8 @@ import mascot from './mascot.webp'
 
 const params = new URLSearchParams(location.search)
 const invite = params.get('room')?.toUpperCase().replace(/[^A-Z]/g, '').slice(0, CODE_LENGTH)
+const testing = !invite && params.get('test') === '1'
+const callbackURL = testing ? '/?test=1' : invite ? '/?room=' + encodeURIComponent(invite) : '/'
 const post = (body: object) => ({
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 })
@@ -32,7 +34,7 @@ function useGame() {
     const sequence = ++latest.current
     if (action) {
       // Unlock sound inside the original tap, before any network requests.
-      if (['create', 'join', 'start', 'vote'].includes(action.type)) activatePremium()
+      if (['create', 'join', 'start', 'test', 'vote'].includes(action.type)) activatePremium()
       setBusy(true)
       setError('')
     }
@@ -54,7 +56,7 @@ function useGame() {
       }
       if (data.error) setError(data.error)
       else if (action) setError('')
-      if (data.room && location.search) history.replaceState(null, '', '/')
+      if (data.room && location.search && !testing) history.replaceState(null, '', '/')
     } catch {
       if (sequence === latest.current) setRetries(n => n + 1)
     } finally {
@@ -77,8 +79,7 @@ function useGame() {
     setBusy(true)
     try {
       const response = await fetch('/api/auth/sign-in/social', post({
-        provider: 'spotify', callbackURL: invite ? '/?room=' + encodeURIComponent(invite) : '/',
-        errorCallbackURL: invite ? '/?room=' + encodeURIComponent(invite) : '/', disableRedirect: true,
+        provider: 'spotify', callbackURL, errorCallbackURL: callbackURL, disableRedirect: true,
       }))
       const data = await response.json()
       if (!response.ok || !data.url) {
@@ -112,7 +113,7 @@ function Home({ connected, connect, send, busy, device }: Actions & {
   return <section class="home">
     <img class="mascot" alt="" src={mascot} />
     <h1>Music Imposter</h1>
-    <p class="tagline">One player hears a different song. Who is it?</p>
+    <p class="tagline">{testing ? '30 seconds · Spotify Premium' : 'One player hears a different song. Who is it?'}</p>
     {!connected ?
       <button class="primary connect" disabled={busy} onClick={connect}>
         <Icon name="spotify" size={27} /> Connect with Spotify
@@ -123,6 +124,9 @@ function Home({ connected, connect, send, busy, device }: Actions & {
         <p role="alert">Spotify couldn’t start. Check that your browser allows protected content.</p>
         <button class="secondary" onClick={() => location.reload()}>Try again</button>
       </> :
+      testing ? <button class="primary" disabled={busy} onClick={() => send({ type: 'test' })}>
+        <Icon name="headphones"/> {busy ? 'Loading…' : 'Test playback'}
+      </button> :
       joining ? <form onSubmit={event => {
         event.preventDefault()
         send({ type: 'join', code })
@@ -139,11 +143,11 @@ function Home({ connected, connect, send, busy, device }: Actions & {
         <button class="primary" disabled={busy} onClick={() => send({ type: 'create' })}><Icon name="plus"/> {busy ? 'Loading…' : 'Create room'}</button>
         <button class="secondary" onClick={() => setJoining(true)}>Join room <Icon name="arrow"/></button>
       </div>}
-    <div class="facts">
+    {testing ? <button class="text-btn" onClick={() => location.assign('/')}>Back to game</button> : <div class="facts">
       <span><Icon name="users" size={18}/>3+ players</span>
       <span><Icon name="spotify" size={18}/>Premium</span>
       <span><Icon name="headphones" size={18}/>Headphones</span>
-    </div>
+    </div>}
   </section>
 }
 

@@ -138,12 +138,14 @@ test('four Premium players share the clock after a late phone tap and recover dr
   const seeks = await second.evaluate(() => {
     const device = (window as any).sdk
     device.position += 5000
-    return device.seeks
+    return device.seeks ?? 0
   })
-  await expect.poll(() => second.evaluate(() => (window as any).sdk.seeks), { timeout: 8000 }).toBeGreaterThan(seeks)
-  const positions = await Promise.all(pages.map(page => page.evaluate(async () =>
-    (await (window as any).sdk.getCurrentState()).position)))
-  expect(Math.max(...positions) - Math.min(...positions)).toBeLessThan(800)
+  await expect.poll(() => second.evaluate(() => (window as any).sdk.seeks ?? 0), { timeout: 8000 }).toBeGreaterThan(seeks)
+  await expect.poll(async () => {
+    const positions = await Promise.all(pages.map(page => page.evaluate(async () =>
+      (await (window as any).sdk.getCurrentState()).position)))
+    return Math.max(...positions) - Math.min(...positions)
+  }).toBeLessThan(800)
   await host.getByText('Vote now').click()
   for (const page of pages) {
     await expect(page.getByText('Who’s the imposter?')).toBeVisible()
@@ -169,4 +171,24 @@ test('Free accounts see a Premium requirement before joining', async ({ page }) 
   await player(page, 'Free', '?room=ABCD', 'free')
   await expect(page.getByText('You need Spotify Premium to play.')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Join', exact: true })).toHaveCount(0)
+})
+
+test('solo test survives sign-in and surfaces an SDK error before the clock starts', async ({ page }) => {
+  await player(page, 'Solo', '?test=1')
+  await page.route('https://api.spotify.com/v1/me/player/play*', async route => {
+    await page.evaluate(async track => {
+      const sdk = (window as any).sdk
+      await sdk.load(track)
+      sdk.events.playback_error({ message: 'Test license failure' })
+    }, route.request().postDataJSON())
+    await route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': '*' } })
+  }, { times: 1 })
+  await page.getByText('Test playback').click()
+  await expect(page.getByText('Test license failure')).toBeVisible()
+  await expect(page.locator('.meter')).toHaveCount(0)
+  await page.getByText('Retry audio').click()
+  await expect(page.locator('.meter')).toBeVisible()
+  expect(await page.evaluate(() => (window as any).sdk.seeks ?? 0)).toBe(0)
+  await page.getByRole('button', { name: 'Leave' }).click()
+  await expect(page.getByText('Test playback')).toBeVisible()
 })

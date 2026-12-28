@@ -1,6 +1,6 @@
 import { playbackReasons } from '../shared'
 
-type Errors = { blocked(): void; failed(reason: string): void }
+type Errors = { blocked(): void; failed(reason: string, detail?: string): void }
 type CueEvents = Errors & { ready(): void; trace?(event: string): void }
 type PlayEvents = Errors & { playing(): void }
 
@@ -20,6 +20,7 @@ type State = {
   track_window: { current_track: { uri: string } }
 }
 interface Player {
+  addListener(name: 'playback_error', fn: (error: { message?: string }) => void): void
   addListener(name: 'ready', fn: (value: { device_id: string }) => void): void
   addListener(name: 'player_state_changed', fn: (state: State | null) => void): void
   addListener(name: string, fn: () => void): void
@@ -27,8 +28,6 @@ interface Player {
   disconnect(): void
   activateElement(): Promise<void>
   getCurrentState(): Promise<State | null>
-  getVolume(): Promise<number>
-  setVolume(volume: number): Promise<void>
   pause(): Promise<void>
   resume(): Promise<void>
   seek(position: number): Promise<void>
@@ -60,9 +59,9 @@ type Round = {
   position: number
   cue: CueEvents
   play?: PlayEvents
-  stage: 'checking' | 'loading' | 'parking' | 'ready' | 'starting' | 'playing'
+  stage: 'parking' | 'ready' | 'starting' | 'playing'
   loaded: boolean
-  muted: boolean
+  probe?: ReturnType<typeof setTimeout>
   attemptedResume: boolean
 }
 
@@ -74,7 +73,6 @@ function connect(update?: (status: Connection) => void) {
   let closed = false
   let device = ''
   let accessToken = ''
-  let volume = 1
   let round: Round | undefined
   let pending: AbortController | undefined
   let blockedTimer: ReturnType<typeof setTimeout> | undefined
@@ -89,20 +87,21 @@ function connect(update?: (status: Connection) => void) {
   }
   function stop() {
     if (!round) return
+    clearTimeout(round.probe)
     round = undefined
     pending?.abort()
     clearTimeout(blockedTimer)
     pause()
   }
-  function fail(current = round, reason = 'device') {
+  function fail(current = round, reason = 'device', detail?: string) {
     if (!current || current !== round) return
     stop()
     const events = current.play ?? current.cue
-    events.failed(reason)
+    events.failed(reason, detail)
   }
   function blocked() {
     clearTimeout(blockedTimer)
-    if (!round || round.stage === 'ready' || round.stage === 'parking' || round.stage === 'checking') return
+    if (!round || round.stage === 'ready' || round.stage === 'parking') return
     if (round.stage === 'playing') round.stage = 'starting'
     const events = round.play ?? round.cue
     events.blocked()
@@ -178,40 +177,21 @@ function connect(update?: (status: Connection) => void) {
     }
   }
 
-  function cued(current: Round) {
-    if (round !== current) return
-    current.stage = 'ready'
-    current.cue.ready()
-  }
-
-  async function prepare(current: Round) {
-    if (!player || !device) return fail(current)
-    // Only the SDK device is muted. iOS ignores setVolume, so delay its PUT until play().
-    const local = player
-    try {
-      const previous = await local.getVolume()
-      if (round !== current) return
-      if (previous > 0) volume = previous
-      await local.setVolume(0)
-      current.muted = await local.getVolume() === 0
-    } catch { current.muted = false }
-    if (round !== current) return
-    current.cue.trace?.(current.muted ? 'muted' : 'fixed-volume')
-    if (!current.muted) return cued(current)
-    current.stage = 'loading'
-    void start(current)
-  }
-
-  async function park(current: Round) {
-    if (!player) return fail(current)
-    const local = player
-    current.stage = 'parking'
-    try {
-      await local.pause()
-      if (round !== current) return
-      await local.seek(current.position)
-      cued(current)
-    } catch { fail(current, 'park') }
+  // An unpaused event can precede a decoder failure. Wait for the SDK clock
+  // to advance on the assigned track before releasing the room timer.
+  function verify(current: Round, initial: number) {
+    if (current.probe) return
+    current.probe = setTimeout(async () => {
+      const state = await player?.getCurrentState().catch(() => null)
+      current.probe = undefined
+      if (round !== current || current.stage !== 'starting') return
+      if (!state || state.paused || state.track_window.current_track.uri !== current.uri ||
+          state.position < initial + 100) return verify(current, initial)
+      clearTimeout(blockedTimer)
+      current.stage = 'playing'
+      current.cue.trace?.('advancing')
+      current.play!.playing()
+    }, 300)
   }
 
   function changed(state: State | null) {
@@ -224,12 +204,12 @@ function connect(update?: (status: Connection) => void) {
       }
       return
     }
-    if (round.stage === 'checking' || round.stage === 'ready') {
+    if (round.stage === 'ready') {
       if (!state.paused) pause()
       return
     }
     round.loaded = true
-    if (round.stage !== 'starting' && round.stage !== 'loading') return
+    if (round.stage !== 'starting') return
     clearTimeout(blockedTimer)
     if (state.paused) {
       round.cue.trace?.('paused')
@@ -242,12 +222,7 @@ function connect(update?: (status: Connection) => void) {
         blockedTimer = setTimeout(blocked, 900)
         resume(current)
       }, 350)
-    } else if (round.stage === 'loading') {
-      void park(round)
-    } else {
-      round.stage = 'playing'
-      round.play!.playing()
-    }
+    } else verify(round, state.position)
   }
 
   function resume(current: Round) {
@@ -259,19 +234,18 @@ function connect(update?: (status: Connection) => void) {
   const controls: Premium = {
     cue(trackId, position, cue) {
       stop()
-      round = { uri: 'spotify:track:' + trackId, position, cue, stage: 'checking', loaded: false, muted: false, attemptedResume: false }
-      void prepare(round)
+      round = { uri: 'spotify:track:' + trackId, position, cue, stage: 'ready', loaded: false, attemptedResume: false }
+      cue.ready()
     },
     play(events) {
       if (!round || round.stage !== 'ready' || !player) return events.failed('device')
       const current = round
       current.play = events
       current.stage = 'starting'
-      if (current.muted) player.setVolume(volume).catch(() => fail(current, 'volume'))
-      resume(current)
+      void start(current)
     },
     retry() {
-      if (!round || (round.stage !== 'starting' && round.stage !== 'loading')) return
+      if (!round || (round.stage !== 'starting')) return
       clearTimeout(blockedTimer)
       activate()
       resume(round)
@@ -279,7 +253,14 @@ function connect(update?: (status: Connection) => void) {
     hold() {
       if (!round || round.stage !== 'playing') return
       round.play = undefined
-      void park(round)
+      const current = round
+      current.stage = 'parking'
+      player!.pause().then(() => {
+        if (round !== current) return
+        current.stage = 'ready'
+        current.loaded = current.attemptedResume = false
+        current.cue.ready()
+      }).catch(() => fail(current, 'park'))
     },
     sync(position) {
       if (!round || !player || round.stage !== 'playing') return
@@ -322,7 +303,17 @@ function connect(update?: (status: Connection) => void) {
       for (const error of ['initialization_error', 'authentication_error']) {
         player.addListener(error, () => { fail(round, error); close() })
       }
-      player.addListener('playback_error', () => fail(round, 'playback'))
+      player.addListener('playback_error', ({ message = '' } = {}) => {
+        if (!round || round.stage === 'ready') return
+        const category = /license|fairplay|widevine|drm|encrypted/i.test(message) ? 'drm'
+          : /network|fetch|connection/i.test(message) ? 'network'
+          : /autoplay|notallowed|gesture/i.test(message) ? 'autoplay'
+          : /decode|codec/i.test(message) ? 'decode'
+          : /abort|interrupt/i.test(message) ? 'aborted'
+          : /unavailable|not playable|restricted/i.test(message) ? 'track' : 'other'
+        round.cue.trace?.('sdk-' + category)
+        fail(round, 'playback', message.slice(0, 300))
+      })
       player.addListener('autoplay_failed', blocked)
       player.addListener('player_state_changed', changed)
       player.connect().then(ok => { if (!ok) close() }).catch(close)

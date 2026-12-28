@@ -21,6 +21,7 @@ type Round = {
   result?: RoomView['result']
 }
 type Room = {
+  test?: boolean
   code: string
   players: Member[]
   recent?: string[]
@@ -31,6 +32,10 @@ type Room = {
 
 type SelectSongs = (source: Source, recent: string[], full: boolean) => Promise<{ common: Track; odd: Track }>
 
+const playbackEvents = new Set([
+  'advancing', 'muted', 'fixed-volume', 'paused', 'hold', 'retry', 'resume', 'mismatch', 'blocked', 'resumed',
+  'sdk-drm', 'sdk-network', 'sdk-autoplay', 'sdk-track', 'sdk-decode', 'sdk-other', 'sdk-aborted',
+])
 const PRESENCE_MS = 35_000
 const LOAD_MS = 45_000
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -54,6 +59,18 @@ function logAudio(room: Room, event: string, now: number, player?: Member) {
     players: room.players.length, ready: round.ready.size, playing: round.playing.size,
     phase: phase(room, now), full: round.full,
   })
+}
+
+function beginRound(room: Room, player: Member, common: Track, odd: Track, full: boolean, now: number) {
+  room.recent = [...(room.recent ?? []), common.id, odd.id].slice(-10)
+  room.round = {
+    common, odd, imposter: pick(room.players), loadingAt: now, full,
+    durationMs: full ? Math.max(common.durationMs, odd.durationMs) : CLIP_MS,
+    ready: new Set(), playing: new Set(), votes: new Map(),
+  }
+  room.number++
+  logAudio(room, 'start', now, player)
+  room.message = undefined
 }
 
 function cancel(room: Room, message: string) {
@@ -106,9 +123,11 @@ export class Game {
   sweep(now = Date.now()) {
     for (const [id, { player, room }] of this.seats) {
       if (now - player.lastSeen > PRESENCE_MS) this.leave(id)
+      else if (room.test && phase(room, now) === 'voting') this.leave(id)
       else if (room.round && !room.round.startAt && now - (room.round.playAt ?? room.round.loadingAt) > LOAD_MS) {
         logAudio(room, 'timeout', now)
-        cancel(room, 'A player couldn’t load Spotify. Try again.')
+        if (room.test) this.leave(id)
+        else cancel(room, 'A player couldn’t load Spotify. Try again.')
       }
     }
   }
@@ -116,11 +135,21 @@ export class Game {
   async act(user: Player, action: Action, select: SelectSongs, now = Date.now()) {
     const seat = this.seats.get(user.id)
     if (action.type === 'leave') return this.leave(user.id)
+    if (action.type === 'test') {
+      if (seat) throw new GameError('Leave your current room first.')
+      const { common, odd } = await select('mix', [], false)
+      if (this.seats.has(user.id)) throw new GameError('Leave your current room first.')
+      const room: Room = { test: true, code: crypto.randomUUID(), players: [], number: 0 }
+      this.rooms.set(room.code, room)
+      this.join(user, room, now)
+      beginRound(room, room.players[0], common, odd, false, now)
+      return
+    }
     if (action.type === 'create' || action.type === 'join') {
       if (seat) throw new GameError('Leave your current room first.')
       if (action.type === 'join') {
         const room = this.rooms.get(action.code)
-        if (!room) throw new GameError('Room not found. Check the code.')
+        if (!room || room.test) throw new GameError('Room not found. Check the code.')
         return this.join(user, room, now)
       }
       let code: string
@@ -146,22 +175,15 @@ export class Game {
       if (players[0] !== player || room.round !== round || players.length < MIN_PLAYERS) {
         throw new GameError('The room changed. Try again.')
       }
-      room.recent = [...(room.recent ?? []), common.id, odd.id].slice(-10)
-      room.round = {
-        common, odd, imposter: pick(players), loadingAt: now, full,
-        durationMs: full ? Math.max(common.durationMs, odd.durationMs) : CLIP_MS,
-        ready: new Set(), playing: new Set(), votes: new Map(),
-      }
-      room.number++
-      logAudio(room, 'start', now, player)
-      room.message = undefined
+      beginRound(room, player, common, odd, full, now)
       return
     }
 
     if (!round || round.result || action.number !== room.number) throw new GameError('Round changed.')
     if (action.type === 'audioTrace') {
-      if (typeof action.event !== 'string' ||
-          !playbackReasons.has(action.event) && !/^(muted|fixed-volume|(http|transfer)-[245]\d{2}|paused|hold|retry|resume|mismatch|blocked|resumed)$/.test(action.event)) {
+      if (typeof action.event !== 'string' || !(
+        playbackReasons.has(action.event) || playbackEvents.has(action.event) || /^(http|transfer)-[245]\d{2}$/.test(action.event)
+      )) {
         throw new GameError('Invalid playback trace.')
       }
       logAudio(room, action.event, now, player)
@@ -181,6 +203,7 @@ export class Game {
       throw new GameError('Refresh this page to reconnect audio.')
     } else if (action.type === 'cancel') {
       logAudio(room, 'cancel', now, player)
+      if (room.test) return this.leave(user.id)
       if (phase(room, now) !== 'voting') cancel(room, 'A player stopped the round.')
     } else if (action.type === 'ready') {
       round.ready.add(player.id)
@@ -220,6 +243,10 @@ export class Game {
     const seat = this.seats.get(id)
     if (!seat) return
     const { room, player } = seat
+    if (room.test && phase(room, now) === 'voting') {
+      this.leave(id)
+      return
+    }
     player.lastSeen = now
     const { code, players, number, round, message } = room
     const view: RoomView = {
