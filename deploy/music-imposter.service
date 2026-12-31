@@ -1,0 +1,15 @@
+[Unit]
+Description=Music Imposter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/music-imposter
+ExecStart=/root/.bun/bin/bun src/server/index.ts
+Restart=always
+RestartSec=2
+Environment=HOST=0.0.0.0
+
+[Install]
+WantedBy=multi-user.target

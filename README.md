@@ -1,65 +1,123 @@
 # Music Imposter
 
-A party game for three or more people. Each player connects a separate Spotify Premium account in their own browser. No game accounts.
+A party game for three or more people. It runs entirely on your own machine (for example a Proxmox VM or LXC). Two Spotify Premium broadcaster accounts on the server play the two tracks; players only enter a name and listen in their browser. No player needs a Spotify account.
+
+## How it works
+
+- The Bun server in `src/server` runs the game, the WebSocket audio relay and two `go-librespot` daemons: a **Host** broadcaster for everyone else’s song and a **Co-host** broadcaster for the imposter’s song.
+- Each `go-librespot` daemon writes raw PCM to a local FIFO. The server stores 100 ms frames, sends each player only their assigned role’s stream (Host → common, Co-host → odd) about 1.5 s ahead of playback time, and keeps everyone on one shared `startAt`.
+- Tracks are preloaded paused while players are still connecting, so starting the round after everyone is ready takes about a second rather than waiting for track loading.
+- Players get an anonymous browser cookie for their seat and enter a display name. Host rotation, rooms, voting and rematch rules are unchanged.
+- Catalog search and Liked Songs use the Host broadcaster’s active Spotify session through go-librespot’s internal API. Liked Songs comes from that account’s 50 latest likes.
+- By default the server binds `0.0.0.0:3000` so phones on the LAN can open it; invite links use the address you opened the page with (or the server’s LAN IP when browsing from localhost).
 
 ## Play
 
-1. Add friends by full name and exact Spotify email in [User Management](https://developer.spotify.com/dashboard/907228c76a504f28a7dfed595c9325eb/users). The game page is public. Spotify restricts access to the app’s approved players.
-2. Open [Music Imposter](https://music-imposter.mxsp.workers.dev), choose **Connect with Spotify** and **Create room**. The buttons appear once Spotify has connected to this browser.
-3. Tap the room code to copy an invitation. Friends open the link, connect and tap **Join**. Use headphones and keep the game open.
-4. Pick **Genre mix**, a specific pair of genres, or **Liked Songs**. The host taps **Start round** once for everyone. One player hears a different song. Leave the game in the foreground. If your browser blocks sound, tap **Enable audio**.
-5. Give clues without naming the song, then vote. The imposter escapes unless they alone have the most votes.
+1. Open the game on the server, enter your name and choose **Create room**.
+2. Tap the room code to copy an invitation. Friends open the link, enter their name and tap **Join**. Use headphones and keep the game open.
+3. Pick **Genre mix**, a specific pair of genres, or **Liked Songs**. The host taps **Start round** once for everyone. One player hears a different song. Leave the game in the foreground. If the browser blocks sound, tap **Enable audio**.
+4. Give clues without naming the song, then vote. The imposter escapes unless they alone have the most votes.
 
-Rounds last 30 seconds by default, using an excerpt from a full Spotify stream. **Full songs** plays from the beginning and opens voting when the longer track ends. The host can tap **Vote now** to end a full round early.
+Rounds last 30 seconds by default. **Full songs** plays from the beginning and opens voting when the longer track ends. The host can tap **Vote now** to end a full round early.
 
 The host can start the next round immediately. Refreshing keeps your seat. If someone leaves during a round, everyone returns to the lobby. The next player becomes host when the host leaves.
 
-## Cloudflare Workers
+## Server setup (Proxmox VM / LXC)
 
-The `deploy` script runs the project’s `cf` CLI. With Cloudflare signed in, run the following from the project root.
+Create a small Debian VM or LXC (1–2 vCPU, 512 MB–1 GB RAM, ~5 GB disk, LAN access). No sound card is needed; the audio backend is a pipe.
+
+From the project directory inside the VM/LXC (root):
+
+```sh
+sudo bash scripts/install-proxmox.sh
+```
+
+This installs Bun if needed, installs `go-librespot` into the project-local `.broadcast/bin/`, installs and starts the `music-imposter.service` systemd unit on port 3000, and prints the status. No `.env` is required for a normal LAN setup.
+
+Manual setup is also fine:
+
+```sh
+curl -fsSL https://bun.sh/install | bash   # in a new shell afterwards
+bun install --frozen-lockfile
+bun run setup:librespot
+bun start
+```
+
+`bun run setup:librespot` installs `go-librespot` into `.broadcast/bin/`: on Linux it downloads the latest release; on macOS it copies a Homebrew build (`brew install go-librespot`, run the script, then `brew uninstall go-librespot`). The server picks up `.broadcast/bin/go-librespot` automatically, or set `LIBRESPOT_BIN`. Shared codec libraries such as flac/libvorbis/mpg123 stay in the system package manager.
+
+### Configuration
+
+All settings are optional. Copy `.env.example` to `.env` only if you want to change defaults.
+
+- `PORT` — HTTP port, default `3000`
+- `HOST` — bind address, default `0.0.0.0` (set `127.0.0.1` for loopback only)
+- `PUBLIC_URL` — optional URL to put in invite links, e.g. a Tailscale name or HTTPS reverse proxy; otherwise derived from the request/LAN
+- `BROADCASTER_DIR` — config/cache directory, default `.broadcast`
+- `LIBRESPOT_BIN` — path to `go-librespot`; default `.broadcast/bin/go-librespot` if present, otherwise `PATH`
+- `BROADCASTER_PORT_BASE` — local API ports for Host/Co-host, default `3678`/`3679`
+- `BROADCASTER_DRIVER=mock` — synthetic tone generators for UI work/tests
+
+### Docker Compose alternative
+
+If you prefer containers on the Proxmox host or VM:
+
+```sh
+docker compose up -d --build
+```
+
+The compose file maps port `3000` and keeps `.broadcast` credentials in the `music-imposter-data` volume. The `Dockerfile` builds the Linux `go-librespot` binary into the image. Set `PUBLIC_URL` in `compose.yaml` if players use a tunnel or proxy.
+
+### Pair the two Spotify accounts
+
+1. Start the server (`sudo bash scripts/install-proxmox.sh`, or `bun start`, or `docker compose up -d`).
+2. Open `http://<server-ip>:3000/pair` on your phone or computer.
+3. Each card shows a pairing link/code for **Host** and **Co-host**. Sign in with the two different Spotify Premium accounts and approve both.
+4. Credentials are saved under `.broadcast/host` and `.broadcast/cohost` (or the `/data` volume) with private permissions. No credentials or tokens are sent to players.
+5. Reload `/pair` until both cards say **Ready**.
+
+Only the Host account is used for catalog search and Liked Songs (via go-librespot’s search and context endpoints; metadata is capped at 50 tracks). Both accounts need Premium. Spotify recently restricted audio-key delivery for newer accounts in librespot/go-librespot; if playback fails with `audio key error 0 1`, that account cannot be used with librespot. Log in with an older account or expect to switch music sources.
+
+**One-account check.** Pair only **Host**, then open `/?test=1` and tap **Test playback**. Solo test rounds always use the Host broadcaster’s common track and never start the Co-host process, so one Premium account is enough to verify pairing, catalog search, PCM relay and browser audio. A real round needs a second, distinct Premium account for the imposter track; one Spotify account cannot play two different tracks at once.
+
+**Before a full game.** Both cards should say **Ready**, and players need to be able to reach the server address. Only one room can broadcast a round at a time. To reset a paired account, stop the service, delete `.broadcast/host/state.json` (or `.broadcast/cohost/state.json`), start it again and pair at `/pair`. For players outside the LAN, expose the server through a private tunnel such as Tailscale or a reverse proxy and optionally set `PUBLIC_URL`; plain HTTP on the LAN is enough for browser audio. Remember to allow the port through the Proxmox firewall.
+
+## Local development
 
 ```sh
 bun install --frozen-lockfile
-bun run deploy --dry-run
-bun run deploy
+bun start
 ```
 
-The deployed Worker already has its secrets. For a new Worker, create an ignored `.local/worker-secrets.json` with `SPOTIFY_CLIENT_ID` and a stable, random 32-byte `BETTER_AUTH_SECRET` encoded as hex. Run `bun run deploy --secrets-file .local/worker-secrets.json`. Register the exact Spotify redirect URI for the deployment. This one uses `https://music-imposter.mxsp.workers.dev/api/auth/callback/spotify`.
+Open http://127.0.0.1:3000/. By default the server expects `go-librespot` and creates config/FIFOs under `.broadcast/`. For UI work without Spotify broadcasters:
 
-One Durable Object coordinates all rooms for this personal app. It saves membership, track metadata, round state and votes so a restart can resume play. Spotify tokens stay out of room storage. Empty rooms are removed automatically.
+```sh
+HOST=127.0.0.1 BROADCASTER_DRIVER=mock bun start
+```
 
-## Local setup
+The mock driver supplies two fixed mock tracks for catalog searches and Liked Songs, so no Spotify account is needed for UI work.
 
-Run `bun install --frozen-lockfile` and `bun start`. Open [the local game](http://127.0.0.1:3000/). Local and hosted games have separate rooms and sessions.
+### Phone test
 
-This Mac has an ignored `.env` and local certificate. To set up another machine, copy `.env.example` to `.env` and set `SPOTIFY_CLIENT_ID` to the public ID from the [Spotify developer dashboard](https://developer.spotify.com/dashboard). Better Auth uses Spotify authorization code with PKCE. The app does not need a Spotify client secret.
+Open `http://<server-ip>:3000/?test=1`, enter a name and tap **Test playback**. It starts a private 30-second one-person round through the real local broadcasters and relay without voting.
 
-- Register `http://127.0.0.1:3000/api/auth/callback/spotify` exactly. Use the IP address in the browser.
-- For phones, set `LAN_URL` to your Mac’s private HTTPS address and port, for example `https://192.168.1.23:3443`. Register the same address with `/api/auth/callback/spotify` appended. Both listeners share rooms. If the IP changes, update the URL, callback and TLS certificate.
-- The LAN listener expects `.local/lan.pem` and `.local/lan-key.pem` for that IP. With mkcert, run `mkdir -p .local` and `mkcert -cert-file .local/lan.pem -key-file .local/lan-key.pem 192.168.1.23` using your IP. Phones need to trust the issuer. Keep private keys on the host. The server falls back to loopback when the configured interface is absent.
+## Spotify behavior and diagnostics
 
-## Spotify and session behavior
+`go-librespot` exposes each broadcaster as a Spotify Connect device on the server. The server controls it through its local API, reads PCM from its FIFO and pauses it at round end. Spotify’s own app or OS controls can still interrupt that account’s playback; if no account is active elsewhere, the broadcasters stay idle between rounds. Only one room can play a round at a time; other rooms are told to wait until it ends.
 
-The [Web Playback SDK](https://developer.spotify.com/personal/documentation/web-playback-sdk) creates a local Spotify Connect device. Each browser uses its own account. Starting a round can interrupt that account’s playback on another device. No widget, audio relay or stored recordings are involved. The game shows the same record on every phone. Spotify’s own app and OS controls may still identify the song.
+**Timing.** As soon as a round is created, the server tells both broadcasters to load their assigned track paused at the clip position. Players connect their audio socket and unlock AudioContext while that loads. Once everyone is ready and both tracks report cued, the server resumes both, waits for the first 100 ms frame from each, then sets one shared `startAt` 1.2 s in the future. Frames are paced to browsers roughly 1.5 s ahead of their playback time. Browsers anchor `startAt` once to their AudioContext clock and schedule each frame contiguously at `startAt + seq * 100 ms`. A late connection or refresh resumes from the current frame instead of replaying the beginning.
 
-**Timing.** Joining or creating a room activates the browser player. Each browser starts its assigned track directly at the shared launch time. The server waits until every SDK reports an advancing playback position before starting the timer. Early players pause if another phone needs time to start. Clients use low-latency clock samples, correct drift above half a second and stop at the room deadline. Bluetooth, network buffering and browser restrictions can still affect audible sync.
+**Audio recovery.** If the browser blocks audio, tap **Enable audio**; the page reconnects to the audio socket and resumes from the current position. The server waits up to 45 seconds during loading, up to 25 seconds for tracks to preload and up to 30 seconds for the first frames; failures cancel the round with a message. Server logs include `[broadcast]` errors and daemon output. Playback errors cancel the round cleanly and are logged with the slot and detail.
 
-**Phone test.** Open [Test playback](https://music-imposter.mxsp.workers.dev/?test=1) in a regular browser and connect Spotify. Leave any existing room, then tap Test playback. The same player runs for 30 seconds in a private one-person room without voting. If the SDK reports an error, the detailed message stays on the test phone. The Worker receives only a category.
+**Permissions and privacy.** Players have no Spotify login and no password. The server stores one HttpOnly cookie per browser for 30 days and keeps names in memory with room seats. The host and co-host broadcasters are the only Spotify sessions, stored on the server only. Liked Songs reads the Host account’s latest likes. The reveal shows both song titles, artists and vote counts.
 
-**Playback recovery.** If the browser blocks autoplay, tap Enable audio. On other failures the affected phone shows a short code and Retry audio. The room waits up to 45 seconds in each startup phase. An early player may hear 1.2 seconds before the game pauses to wait for the other phones.
+**Policy note.** `go-librespot` is an unofficial Spotify client. Using it for synchronized group playback is likely against Spotify’s terms, and Spotify may change its protocol at any time. This is intended as a private personal project on your own network.
 
-**Diagnostics.** Filter Cloudflare Worker logs for `spotify-audio`. Group by `roundTime` and `seat` (host is 1). Compare `launchDeltaMs` across seats. Times reflect server receipt and can include network delay. A successful HTTP response only confirms that Spotify accepted a command. Look for each SDK’s playing event, followed by any hold, blocked, retry or failure events. The app records predefined codes and counts without track IDs, device IDs, credentials or player names.
-
-**Music.** Genre mix chooses two contrasting styles, randomly assigns one to the imposter and avoids shared artists. Liked Songs draws from the host’s 50 latest likes and favors different artists and release eras. The game prefers fresh tracks and similar durations for full songs. Each browser receives only its own track ID and duration during listening. The reveal includes both song titles, artists and vote counts.
-
-**Permissions.** Spotify sign-in requests `streaming`, `user-read-private` and `user-read-email` for the [SDK](https://developer.spotify.com/personal/documentation/web-playback-sdk/howtos/web-app-player), `user-modify-playback-state` to target the browser device, and `user-library-read` for Liked Songs. The app uses the Spotify account ID for identity. The authenticated, same-origin token endpoint only returns the current player’s access token to the SDK. It never returns the refresh token.
-
-Better Auth uses encrypted browser cookies. Sessions last up to eight hours. Restarting the local Bun server also ends its sessions. Leave the room and tap your name to disconnect. You can also [revoke Spotify access](https://www.spotify.com/account/apps/). Inactive seats expire after roughly 35 seconds.
+**Persistence.** The local Bun server keeps rooms and seats in memory. Restarting it clears active rooms and players re-enter names; `.broadcast/` credentials survive restarts.
 
 ## Checks
 
 - `bun run check` checks TypeScript.
-- `bun test` checks the room rules, timing, song selection and Premium player controls.
-- `bun run test:browser` uses isolated Chrome sessions with a mock Spotify SDK and two original Sound test clips. It covers host-started playback, voting, a four-player full-song round with a late gesture, drift correction, a Free account and token isolation. It requires Chrome and takes about a minute.
+- `bun test` checks room rules, catalog selection, PCM decoding, broadcaster preloading, pacing, routing and synchronization.
+- `bun run test:browser` uses isolated Chrome sessions against `tests/browser/mock-server.ts` with the mock broadcaster. It covers name entry, invitations, a timed round with voting and rematch, a four-player full round with host early-end, and the solo test round. Requires Chrome.
 
 [Artwork and generation prompt](docs/mascot.md)

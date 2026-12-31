@@ -19,10 +19,11 @@ async function lobby(size = 3) {
   const ids = view(0).players.map(p => p.id)
   const ready = async (full = false) => {
     await send(0, { type: 'start', full })
-    for (let i = 0; i < size; i++) await send(i, { type: 'ready', number: view(i).number })
-    const play = view(0).playAt!
-    for (let i = 0; i < size; i++) await send(i, { type: 'playing', number: view(i).number }, play)
-    return view(0).startAt! + view(0).durationMs!
+    const number = view(0).number
+    for (let i = 0; i < size; i++) await send(i, { type: 'ready', number })
+    const startAt = 1000
+    expect(game.beginBroadcast(code, number, startAt, 0)).toBe(true)
+    return startAt + view(0).durationMs!
   }
   return { game, send, view, code, ids, ready }
 }
@@ -42,8 +43,8 @@ test('membership, room isolation, host authority and name collisions', async () 
   await expect(send(0, { type: 'start' })).rejects.toThrow('already')
 })
 
-test('one distinct song, private identities, simultaneous clock only after all players are ready', async () => {
-  const { send, view } = await lobby(5)
+test('one distinct song, private identities, and a shared clock only after all players are ready', async () => {
+  const { game, send, view, code } = await lobby(5)
   await send(0, { type: 'start' })
   const assigned = users.map((_, i) => view(i).track!.id)
   const counts = [...new Set(assigned)].map(id => assigned.filter(t => t === id).length)
@@ -54,24 +55,24 @@ test('one distinct song, private identities, simultaneous clock only after all p
     expect(snapshot).not.toContain('imposter')
     expect(snapshot).not.toContain('Track ' + assigned.find(t => t !== assigned[i]))
     expect(view(i).phase).toBe('loading')
+    expect(view(i).startAt).toBeUndefined()
     await send(i, { type: 'ready', number: 1 }, 500)
-    await send(i, { type: 'ready', number: 1 }, 550)
+    if (i < 4) expect(game.beginBroadcast(code, 1, 9000, 550)).toBe(false)
   }
-  const play = view(0).playAt!
-  expect(play).toBe(2300)
-  await expect(send(2, { type: 'playing', number: 1 }, 600)).rejects.toThrow('Wait')
-  for (let i = 0; i < 4; i++) await send(i, { type: 'playing', number: 1 }, play)
-  expect(view(1, play + 6000).startAt).toBeUndefined()
-  await send(4, { type: 'playing', number: 1 }, play + 6500)
-  await send(4, { type: 'playing', number: 1 }, play + 7000)
-  const start = view(0).startAt!
-  expect(start).toBe(play + 6500)
+  expect(game.beginBroadcast(code, 1, 9000, 600)).toBe(true)
   for (let i = 0; i < 5; i++) {
-    expect(view(i).startAt).toBe(start)
-    expect(view(i, start + 29999).phase).toBe('listening')
-    expect(view(i, start + 30000).phase).toBe('voting')
-    expect(view(i, start + 30000).track).toBeUndefined()
+    expect(view(i).startAt).toBe(9000)
+    expect(view(i, 38999).phase).toBe('listening')
+    expect(view(i, 39000).phase).toBe('voting')
+    expect(view(i, 39000).track).toBeUndefined()
   }
+  const imposterIndex = assigned.findIndex((id, i) => assigned.filter(t => t === id).length === 1)
+  const imposterId = view(imposterIndex).me
+  for (let i = 0; i < 5; i++) {
+    expect(game.roleFor(users[i].id, code, 1)).toBe(i === imposterIndex ? 'odd' : 'common')
+  }
+  expect(game.roleFor('stranger', code, 1)).toBeUndefined()
+  expect(imposterId).toBeTruthy()
 })
 
 test('private ballots lock, ties favor the imposter, next round is fresh', async () => {
@@ -105,10 +106,9 @@ test('load failures, stale players and empty rooms recover', async () => {
   game.sweep(46000)
   expect(view(0).phase).toBe('lobby')
   await send(0, { type: 'start' })
-  await expect(send(2, { type: 'failed', number: 2 })).rejects.toThrow('Refresh')
-  expect(view(0).phase).toBe('loading')
-  await send(2, { type: 'cancel', number: 2 })
+  await expect(send(2, { type: 'cancel', number: 2 })).resolves.toBeUndefined()
   expect(view(0).phase).toBe('lobby')
+  expect(view(0).message).toContain('stopped the round')
   await send(0, { type: 'start' })
   view(1, 34000)
   view(2, 34000)
@@ -119,7 +119,17 @@ test('load failures, stale players and empty rooms recover', async () => {
   await expect(send(0, { type: 'join', code })).rejects.toThrow('not found')
 })
 
-test('a Worker restart preserves the round, votes and host identity until the room expires', async () => {
+test('broadcast failures cancel the round with a message', async () => {
+  const { game, send, view, code } = await lobby()
+  await send(0, { type: 'start' })
+  for (let i = 0; i < 3; i++) await send(i, { type: 'ready', number: 1 })
+  expect(game.failBroadcast(code, 1, 'Spotify couldn’t start the round.')).toBe(true)
+  expect(view(0).phase).toBe('lobby')
+  expect(view(0).message).toBe('Spotify couldn’t start the round.')
+  expect(game.failBroadcast(code, 1, 'stale')).toBe(false)
+})
+
+test('state survives a restart mid-round until the room expires', async () => {
   const { game, view, ids, ready } = await lobby()
   const end = await ready()
   const tracksBefore = ids.map((_, i) => view(i, end - 1).track)
@@ -166,21 +176,6 @@ test('the lobby needs no library and only the host chooses a source', async () =
   expect(view(0).message).toContain('stopped the round')
 })
 
-test('a failed phone can retry without releasing the clock or logging arbitrary data', async () => {
-  const { send, view } = await lobby()
-  await send(0, { type: 'start' })
-  for (let i = 0; i < 3; i++) await send(i, { type: 'ready', number: 1 })
-  const at = view(0).playAt!
-  await send(0, { type: 'playing', number: 1 }, at)
-  await send(0, { type: 'audioIssue', number: 1, reason: 'park' }, at + 1200)
-  for (const i of [1, 2]) await send(i, { type: 'playing', number: 1 }, at + 1400)
-  expect(view(1).readyCount).toBe(2)
-  expect(view(1).startAt).toBeUndefined()
-  await expect(send(0, { type: 'audioTrace', number: 1, event: 'arbitrary text' })).rejects.toThrow('Invalid playback trace')
-  await send(0, { type: 'playing', number: 1 }, at + 2200)
-  expect(view(1).startAt).toBe(at + 2200)
-})
-
 test('solo playback uses the round clock, rejects joins and skips voting', async () => {
   const game = new Game()
   const send = (action: Action, now = 0) => game.act(users[0], action, tracks, now)
@@ -191,11 +186,11 @@ test('solo playback uses the round clock, rejects joins and skips voting', async
   expect(room.durationMs).toBe(30000)
   await expect(game.act(users[1], { type: 'join', code: room.code }, tracks, 0)).rejects.toThrow('not found')
   await expect(send({ type: 'start' })).rejects.toThrow('three')
+  expect(game.roleFor(users[0].id, room.code, 1)).toBe('common')
   await send({ type: 'ready', number: 1 })
-  const at = game.view(users[0].id, 0)!.playAt!
-  await send({ type: 'playing', number: 1 }, at)
-  expect(game.view(users[0].id, at + 29999)?.phase).toBe('listening')
-  expect(game.view(users[0].id, at + 30000)).toBeUndefined()
+  expect(game.beginBroadcast(room.code, 1, 1000, 0)).toBe(true)
+  expect(game.view(users[0].id, 30999)?.phase).toBe('listening')
+  expect(game.view(users[0].id, 31000)).toBeUndefined()
   expect(game.snapshot()).toBeUndefined()
   await send({ type: 'test' })
   await send({ type: 'cancel', number: 1 })

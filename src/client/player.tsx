@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import { CLIP_MS, type Action, type RoomView } from '../shared'
-import { activatePremium, getPremium, type Premium } from './premium'
+import { useEffect, useRef, useState } from 'preact/hooks'
+import { AUDIO_CHUNK_MS, CLIP_MS, type Action, type AudioControl, type RoomView } from '../shared'
+import { decodePcm, ensureAudioRunning, getAudioContext, unlockAudio } from './audio'
 import { Icon } from './icons'
 
 type Props = {
@@ -15,168 +15,197 @@ function clock(ms: number) {
 }
 
 export function Listening({ room, offset, send }: Props) {
-  const device = useRef<Premium | null>(null)
-  const tick = useRef(() => {})
-  const state = useRef({ room, offset })
-  state.current = { room, offset }
-  const [detail, setDetail] = useState('')
-  const [issue, setIssue] = useState('')
-  const [attempt, setAttempt] = useState(0)
-  const [blocked, setBlocked] = useState(false)
-  const [slow, setSlow] = useState(false)
+  const state = useRef({ room, offset, send })
+  state.current = { room, offset, send }
+  const { number, full, durationMs = CLIP_MS } = room
   const [elapsed, setElapsed] = useState(0)
-  const { number, startAt, playAt, full, durationMs = CLIP_MS } = room
+  const [liveStartAt, setLiveStartAt] = useState<number | undefined>(room.startAt)
+  const [blocked, setBlocked] = useState(false)
+  const [heard, setHeard] = useState(false)
+  const [issue, setIssue] = useState('')
+  const [slow, setSlow] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  const [connected, setConnected] = useState(false)
+  const displayStart = room.startAt ?? liveStartAt
+  const allReady = room.readyCount === room.players.length
+  const startRef = useRef<number | undefined>(displayStart)
+  startRef.current = displayStart
 
-  // Diagnostics must never supersede a poll or delay a playback action.
-  function trace(event: string) {
-    void fetch('/api/game', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'audioTrace', number, event }),
-    }).catch(() => {})
-  }
+  useEffect(() => {
+    if (room.startAt) setLiveStartAt(room.startAt)
+  }, [room.startAt])
 
-  useLayoutEffect(() => {
-    const track = room.track!
-    const duration = full ? track.durationMs : CLIP_MS
+  useEffect(() => {
     let disposed = false
-    let cued = false
-    let started = false
-    let playing = false
-    let held = false
-    const base = full ? 0 : Math.min(30000, Math.floor((track.durationMs - CLIP_MS) / 2))
-    let nextSync = 0
-    let watchdog: number
-    let startTimer: number
-    let stopTimer: number
-    const slowTimer = window.setTimeout(() => setSlow(true), 8000)
-    const now = () => Date.now() + state.current.offset
-    const elapsed = () => state.current.room.startAt ? Math.max(0, now() - state.current.room.startAt) : 0
+    let ws: WebSocket | undefined
+    let reconnectTimer: number | undefined
+    let endTimer: number | undefined
+    let readySent = false
+    let streamStartAt = state.current.room.startAt
+    // Map server time onto this AudioContext's clock once per stream. Scheduling
+    // every chunk from one anchor keeps consecutive buffers exactly contiguous;
+    // recomputing per chunk from Date.now() adds 1–2 ms seams ten times a second.
+    let anchor: number | undefined
+    const sources = new Set<AudioBufferSourceNode>()
 
-    function stop() {
+    function stopSources() {
+      for (const source of sources) {
+        try { source.stop() } catch {}
+      }
+      sources.clear()
+    }
+    function clearEnd() {
+      if (endTimer) clearTimeout(endTimer)
+      endTimer = undefined
+    }
+    function scheduleEnd(start: number) {
+      clearEnd()
+      const ctx = getAudioContext()
+      if (!ctx) return
+      const { room: current, offset: off } = state.current
+      const remaining = start + (current.durationMs ?? CLIP_MS) - (Date.now() + off)
+      endTimer = window.setTimeout(stopSources, Math.max(0, remaining))
+    }
+    function markReady() {
+      if (disposed) return
+      const ctx = getAudioContext()
+      if (!ctx) {
+        setIssue('This browser can’t play audio.')
+        return
+      }
+      if (ctx.state !== 'running') {
+        setBlocked(true)
+        return
+      }
+      setBlocked(false)
+      if (readySent) return
+      readySent = true
+      state.current.send({ type: 'ready', number })
+    }
+    function schedulePcm(seq: number, bytes: Uint8Array) {
+      const ctx = getAudioContext()
+      if (!ctx || ctx.state !== 'running') {
+        setBlocked(true)
+        return
+      }
+      const start = streamStartAt ?? state.current.room.startAt
+      if (start === undefined) return
+      const decoded = decodePcm(seq, bytes)
+      if (!decoded) return
+      const chunkSeconds = AUDIO_CHUNK_MS / 1000
+      if (anchor === undefined) {
+        const delay = (start + seq * AUDIO_CHUNK_MS - (Date.now() + state.current.offset)) / 1000
+        anchor = delay > 0.05
+          ? ctx.currentTime + delay - seq * chunkSeconds
+          : ctx.currentTime + 0.12 - seq * chunkSeconds
+      }
+      let when = anchor + seq * chunkSeconds
+      if (when < ctx.currentTime + 0.02) {
+        // A late/replayed chunk arrived after its slot: restart the anchor just
+        // ahead of now so this and later chunks stay contiguous.
+        anchor = ctx.currentTime + 0.06 - seq * chunkSeconds
+        when = anchor + seq * chunkSeconds
+      }
+      const source = ctx.createBufferSource()
+      source.buffer = decoded.buffer
+      source.connect(ctx.destination)
+      sources.add(source)
+      source.onended = () => sources.delete(source)
+      try {
+        source.start(when)
+        setHeard(true)
+      } catch {}
+    }
+    function onMessage(event: MessageEvent) {
+      if (typeof event.data === 'string') {
+        try {
+          const message = JSON.parse(event.data) as AudioControl
+          if (message.number !== number) return
+          if (message.type === 'start') {
+            streamStartAt = message.startAt
+            anchor = undefined
+            setLiveStartAt(message.startAt)
+            scheduleEnd(message.startAt)
+          } else if (message.type === 'stop') {
+            anchor = undefined
+            stopSources()
+            clearEnd()
+          }
+        } catch {}
+        return
+      }
+      if (!(event.data instanceof ArrayBuffer) || event.data.byteLength <= 4) return
+      const seq = new DataView(event.data).getUint32(0, false)
+      schedulePcm(seq, new Uint8Array(event.data, 4))
+    }
+    function connect() {
+      if (disposed) return
+      const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://'
+      const socket = new WebSocket(protocol + location.host + '/api/audio?number=' + number)
+      ws = socket
+      socket.binaryType = 'arraybuffer'
+      socket.onopen = () => {
+        if (disposed) return
+        setConnected(true)
+        markReady()
+      }
+      socket.onmessage = onMessage
+      socket.onclose = () => {
+        if (disposed) return
+        setConnected(false)
+        stopSources()
+        clearEnd()
+        if (ws === socket) ws = undefined
+        reconnectTimer = window.setTimeout(connect, 900)
+      }
+      socket.onerror = () => { try { socket.close() } catch {} }
+    }
+
+    streamStartAt = state.current.room.startAt
+    connect()
+    const slowTimer = window.setTimeout(() => setSlow(true), 8000)
+    return () => {
       disposed = true
       clearTimeout(slowTimer)
-      clearTimeout(startTimer)
-      clearTimeout(stopTimer)
-      clearTimeout(watchdog)
-      device.current?.stop()
-      device.current = null
-    }
-
-    function failed(reason: string, message?: string) {
-      if (disposed) return
-      stop()
-      setBlocked(false)
-      setDetail(room.players.length === 1 ? message ?? '' : '')
-      setIssue(reason)
-      send({ type: 'audioIssue', number, reason })
-    }
-
-    function blocked() {
-      if (disposed) return
-      clearTimeout(watchdog)
-      setBlocked(true)
-      trace('blocked')
-    }
-
-    function unblocked() {
-      clearTimeout(watchdog)
-      setBlocked(false)
-    }
-
-    function play() {
-      if (disposed || started || !cued || !device.current) return
-      if (elapsed() >= duration) return stop()
-      started = true
-      watchdog = window.setTimeout(() => failed('play-timeout'), 7000)
-      device.current.play({ blocked, failed, playing() {
-        if (disposed) return
-        unblocked()
-        playing = true
-        nextSync = elapsed() + 1500
-        if (!state.current.room.startAt) {
-          send({ type: 'playing', number })
-          // Don't let an early phone keep playing while another needs a tap.
-          watchdog = window.setTimeout(() => {
-            if (disposed || state.current.room.startAt || !playing) return
-            held = true
-            cued = started = playing = false
-            trace('hold')
-            device.current?.hold()
-          }, 1200)
-        } else trace('resumed')
-      } })
-    }
-
-    function cue(player: Premium) {
-      if (disposed) return
-      unblocked()
-      cued = started = playing = false
-      device.current = player
-      watchdog = window.setTimeout(() => failed('cue-timeout'), 9000)
-      player.cue(track.id, base + elapsed(), { trace, blocked, failed, ready() {
-        if (disposed) return
-        unblocked()
-        cued = true
-        if (!state.current.room.playAt) send({ type: 'ready', number })
-        else schedule()
-      } })
-    }
-
-    function schedule() {
-      if (disposed) return
-      clearTimeout(startTimer)
-      clearTimeout(stopTimer)
-      const { playAt, startAt } = state.current.room
-      const target = held ? startAt : playAt
-      if (target && cued && !started) startTimer = window.setTimeout(play, Math.max(0, target - now()))
-      if (startAt) {
-        stopTimer = window.setTimeout(stop, Math.max(0, startAt + duration - now()))
-      }
-    }
-    tick.current = schedule
-    getPremium().then(player => {
-      if (disposed) return
-      if (player) cue(player)
-      else failed('device')
-    })
-    // Enforce a local cutoff even if a phone loses the room connection.
-    const interval = window.setInterval(() => {
-      if (!state.current.room.startAt) return
-      const time = elapsed()
-      setElapsed(time)
-      if (disposed || !playing || time < nextSync || time >= duration) return
-      device.current?.sync(base + time)
-      nextSync = time + 5000
-    }, 100)
-    window.addEventListener('pagehide', stop)
-    return () => {
-      clearInterval(interval)
-      window.removeEventListener('pagehide', stop)
-      stop()
+      clearTimeout(reconnectTimer)
+      clearEnd()
+      stopSources()
+      try { ws?.close() } catch {}
     }
   }, [number, attempt])
 
-  useEffect(() => tick.current(), [playAt, startAt, offset])
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const start = startRef.current
+      const { offset: off, room: current } = state.current
+      setElapsed(start ? Math.max(0, Date.now() + off - start) : 0)
+      if (start && current.durationMs && Date.now() + off >= start + current.durationMs) {
+        setElapsed(current.durationMs)
+      }
+    }, 100)
+    return () => clearInterval(timer)
+  }, [])
 
-  return <section class="panel listening">
+  return <section class="panel listening" data-audio={heard ? 'playing' : 'waiting'}>
     <p class="eyebrow">Round {number}</p>
-    <div class={'vinyl' + (startAt ? ' spinning' : '')} aria-hidden="true"><Icon name="headphones" size={40}/></div>
-    <h1>{startAt ? clock(durationMs - elapsed) : 'Headphones on'}</h1>
-    {startAt ? <div class="meter"><div style={{ width: Math.max(0, 100 - 100 * elapsed / durationMs) + '%' }} /></div>
-      : !blocked && !issue && <p>{room.readyCount} of {room.players.length} {playAt ? 'started' : 'ready'}</p>}
+    <div class={'vinyl' + (displayStart ? ' spinning' : '')} aria-hidden="true"><Icon name="headphones" size={40}/></div>
+    <h1>{displayStart ? clock(durationMs - elapsed) : 'Headphones on'}</h1>
+    {displayStart ? <div class="meter"><div style={{ width: Math.max(0, 100 - 100 * elapsed / durationMs) + '%' }} /></div>
+      : !blocked && !issue && <p>{allReady ? 'Starting Spotify…' : `${room.readyCount} of ${room.players.length} ready`}</p>}
+    {!displayStart && !connected && !blocked && <p>Connecting audio…</p>}
     {issue && <>
-      <p>Spotify · {issue}</p>
-      {detail && <p style={{ overflowWrap: 'anywhere' }}>{detail}</p>}
-      <button class="primary" onClick={() => {
-        trace('retry')
-        if (['play-404', 'transfer-404', 'device', 'token', 'authentication_error', 'initialization_error', 'account_error'].includes(issue)) return location.reload()
-        activatePremium()
-        setIssue('')
-        setAttempt(n => n + 1)
-      }}>Retry audio</button>
+      <p>{issue}</p>
+      <button class="primary" onClick={() => location.reload()}>Reload</button>
     </>}
-    {blocked && <button class="primary" onClick={() => { trace('retry'); device.current?.retry() }}><Icon name="spotify"/>Enable audio</button>}
-    {!startAt && slow && <button class="text-btn" onClick={() => send({ type: 'cancel', number })}>Back to room</button>}
-    {startAt && full && room.host && <button class="secondary" onClick={() => send({ type: 'end', number })}>Vote now</button>}
+    {blocked && <button class="primary" onClick={() => {
+      unlockAudio()
+      void ensureAudioRunning().then(ok => {
+        if (!ok) return
+        setBlocked(false)
+        setAttempt(n => n + 1)
+      })
+    }}><Icon name="spotify"/>Enable audio</button>}
+    {!displayStart && slow && <button class="text-btn" onClick={() => send({ type: 'cancel', number })}>Back to room</button>}
+    {displayStart && full && room.host && <button class="secondary" onClick={() => send({ type: 'end', number })}>Vote now</button>}
   </section>
 }

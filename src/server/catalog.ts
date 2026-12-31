@@ -11,78 +11,66 @@ const pairs: Record<Exclude<Source, 'mix' | 'liked'>, [string, string]> = {
   punk: ['folk', 'punk'],
 }
 
-type SpotifyTrack = {
+export type CatalogTrack = {
   id: string
-  name: string
-  artists: { name: string }[]
-  album?: { release_date?: string }
-  external_ids?: { isrc?: string }
-  is_local?: boolean
-  is_playable?: boolean
-  restrictions?: { reason: string }
-  duration_ms: number
+  title: string
+  artist: string
+  artists: string[]
+  durationMs: number
+  year?: number
+  isrc?: string
 }
 
-async function catalog<T>(token: string, path: string): Promise<T> {
-  const response = await fetch('https://api.spotify.com/v1/' + path, {
-    headers: { Authorization: 'Bearer ' + token },
-    signal: AbortSignal.timeout(8000),
-  }).catch(() => null)
-  if (response?.status === 429) throw new GameError('Spotify is busy. Try again in a minute.')
-  if (response?.status === 401 || response?.status === 403) throw new GameError('Reconnect Spotify to start a round.')
-  if (!response?.ok) throw new GameError('Can’t reach Spotify. Try again.')
-  return response.json() as Promise<T>
+export type CatalogSource = {
+  searchGenre(genre: string, offset: number): Promise<CatalogTrack[]>
+  likedTracks(): Promise<CatalogTrack[]>
 }
 
-async function search(token: string, genre: string) {
-  // Scatter picks across the top 50 without a separate pagination request.
-  const query = new URLSearchParams({
-    type: 'track', q: 'genre:' + genre, limit: '10', offset: String(randomInt(5) * 10),
-  })
-  const result = await catalog<{ tracks: { items: (SpotifyTrack | null)[] } }>(token, 'search?' + query)
-  return result.tracks.items
+type Candidate = {
+  track: Track
+  artists: string[]
+  title: string
+  isrc?: string
+  year: number
+  lastPlayed: number
 }
 
-function candidates(items: (SpotifyTrack | null)[], recent: readonly string[]) {
-  return items.flatMap(song => {
-    if (!song?.id || !song.name || !song.artists?.length || song.is_local || song.is_playable === false ||
-        song.restrictions?.reason || !(song.duration_ms >= CLIP_MS + 15_000)) return []
-    const artists = song.artists.map(a => a.name)
+function candidates(items: CatalogTrack[], recent: readonly string[]): Candidate[] {
+  return items.flatMap(item => {
+    if (!item.id || !item.title || !item.artists?.length || !(item.durationMs >= CLIP_MS + 15_000)) return []
     return [{
-      track: { id: song.id, title: song.name, artist: artists.join(', '), durationMs: song.duration_ms },
-      artists: artists.map(name => name.toLowerCase()),
-      title: song.name.toLowerCase().split(/\s+(?:-|\()/)[0].trim(),
-      isrc: song.external_ids?.isrc?.toUpperCase(),
-      year: Number(song.album?.release_date?.slice(0, 4)),
-      lastPlayed: recent.lastIndexOf(song.id),
+      track: { id: item.id, title: item.title, artist: item.artist, durationMs: item.durationMs },
+      artists: item.artists.map(name => name.toLowerCase()),
+      title: item.title.toLowerCase().split(/\s+(?:-|\()/)[0].trim(),
+      isrc: item.isrc?.toUpperCase(),
+      year: item.year ?? 0,
+      lastPlayed: recent.lastIndexOf(item.id),
     }]
   })
 }
 
-async function pools(token: string, source: Source, recent: readonly string[]) {
+async function pools(catalog: CatalogSource, source: Source, recent: readonly string[]) {
   if (source === 'liked') {
-    const liked = await catalog<{ items: { track: SpotifyTrack | null }[] }>(token, 'me/tracks?limit=50')
-    const songs = candidates(liked.items.map(item => item.track), recent)
+    const songs = candidates(await catalog.likedTracks(), recent)
     return [songs, songs]
   }
   const options = Object.values(pairs)
   const genres = source === 'mix' ? options[randomInt(options.length)] : pairs[source]
-  return Promise.all(genres.map(async genre => candidates(await search(token, genre), recent)))
+  return Promise.all(genres.map(async genre =>
+    candidates(await catalog.searchGenre(genre, randomInt(5) * 10), recent)))
 }
 
 export async function pickSongs(
-  token: string, source: Source, recent: readonly string[] = [], full = false,
+  catalog: CatalogSource, source: Source, recent: readonly string[] = [], full = false,
 ): Promise<{ common: Track; odd: Track }> {
   if (!isSource(source)) throw new GameError('Choose a music source.')
-  const [left, right] = await pools(token, source, recent)
+  const [left, right] = await pools(catalog, source, recent)
   let best: { shared: number; repeats: number; lastPlayed: number; era: number; gap: number } | undefined
   const choices: [Track, Track][] = []
   for (const a of left) for (const b of right) {
     if (a.track.id === b.track.id || a.title === b.title || (a.isrc && a.isrc === b.isrc)) continue
     const sharedArtist = a.artists.some(name => b.artists.includes(name))
     if (sharedArtist && source !== 'liked') continue
-    // Personal artist profiles omit genre tags. For likes, prefer unrelated
-    // artists first, then fresh tracks, then different eras.
     const decades = Math.floor(Math.abs(a.year - b.year) / 10) || 0
     const rank = {
       shared: Number(sharedArtist),

@@ -1,83 +1,99 @@
+import { randomBytes } from 'node:crypto'
 import { Game, GameError } from './game'
-import { createAuth } from './spotify'
 import { pickSongs } from './catalog'
+import { COOKIE_NAME, readCookie } from './identity'
+import { publicOrigin, sameOrigin } from './origin'
+import type { BroadcastManager } from './broadcast'
 import type { Action } from '../shared'
 
 type ApiOptions = {
-  origin: string
-  clientId?: string
-  secret?: string
-  inviteOrigin?: string
-  save?: () => Promise<void>
+  publicUrl?: string
+  manager: BroadcastManager
+  sync?: () => Promise<void>
+}
+
+function playerId(value: string | undefined) {
+  return value && /^[a-f0-9]{32}$/.test(value) ? value : undefined
+}
+
+function cleanName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const name = value.trim().replace(/\s+/g, ' ').slice(0, 40)
+  return name || undefined
 }
 
 export function createApi(game: Game, options: ApiOptions) {
-  const { origin, clientId, inviteOrigin = origin } = options
-  const auth = createAuth(origin, clientId || 'unconfigured', options.secret)
+  const { publicUrl, manager, sync } = options
+  const names = new Map<string, string>()
 
-  async function spotifyToken(headers: Headers, target: Headers) {
-    const token = await auth.api.getAccessToken({
-      headers, body: { useAccountCookie: true }, returnHeaders: true,
-    }).catch(() => null)
-    if (!token?.response.accessToken) throw new GameError('Reconnect Spotify to play.')
-    for (const cookie of token.headers.getSetCookie()) target.append('set-cookie', cookie)
-    return token.response.accessToken
-  }
-
-  // The Web Playback SDK runs in the player's own browser. Never expose a
-  // refresh token or put a Spotify credential in the room snapshot.
-  async function handleToken(req: Request) {
-    if (req.method !== 'POST' || req.headers.get('origin') !== origin) return new Response(null, { status: 403 })
-    const headers = new Headers({ 'cache-control': 'no-store' })
-    if (!await auth.api.getSession({ headers: req.headers })) return new Response(null, { status: 401, headers })
-    const accessToken = await spotifyToken(req.headers, headers).catch(() => null)
-    return accessToken ? Response.json({ accessToken }, { headers }) : new Response(null, { status: 401, headers })
+  function cookie(id: string, req: Request) {
+    const forwarded = req.headers.get('x-forwarded-proto')?.startsWith('https')
+    const secure = forwarded || new URL(req.url).protocol === 'https:'
+    return `${COOKIE_NAME}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}${secure ? '; Secure' : ''}`
   }
 
   async function handleGame(req: Request) {
-    const { headers } = req
-    const session = await auth.api.getSession({ headers })
-    const user = session && { id: session.user.email, name: session.user.name }
-    const responseHeaders = new Headers({ 'cache-control': 'no-store' })
+    const headers = new Headers({ 'cache-control': 'no-store' })
+    let id = playerId(readCookie(req.headers.get('cookie'), COOKIE_NAME))
+    if (!id) {
+      id = randomBytes(16).toString('hex')
+      headers.append('set-cookie', cookie(id, req))
+    }
+    const identity = { id, name: names.get(id) }
+    const inviteOrigin = publicOrigin(req, publicUrl)
     const reply = (error?: string) => Response.json({
-      name: user?.name, room: user && game.view(user.id), now: Date.now(), inviteOrigin, error,
-    }, { headers: responseHeaders })
+      name: identity.name,
+      room: identity.name ? game.view(identity.id) : undefined,
+      now: Date.now(),
+      inviteOrigin,
+      error,
+    }, { headers })
 
     if (req.method === 'GET') return reply()
-    if (req.method !== 'POST' || headers.get('origin') !== origin) {
+    if (req.method !== 'POST' || !sameOrigin(req)) {
       return new Response(null, { status: 403 })
     }
-    if (!user) return reply('Connect Spotify to play.')
+
     const action = await req.json().catch(() => null) as Action | null
     if (!action?.type) return reply('Invalid action.')
+    if ('name' in action) {
+      const name = cleanName(action.name)
+      if (name) {
+        identity.name = name
+        names.set(identity.id, name)
+      }
+    }
+    if ((action.type === 'create' || action.type === 'join' || action.type === 'test') && !identity.name) {
+      return reply('Enter your name.')
+    }
+
     try {
-      await game.act(user, action, async (source, recent, full) => {
-        return pickSongs(await spotifyToken(headers, responseHeaders), source, recent, full)
+      if (action.type === 'start' || action.type === 'test') {
+        await sync?.()
+        if (manager.busy()) throw new GameError('Another round is playing right now. Try again when it ends.')
+        const ready = await manager.ready(action.type === 'test' ? ['host'] : undefined)
+        if (!ready.ok) throw new GameError(ready.message + ' Open /pair on this server.')
+      }
+      await game.act({ id: identity.id, name: identity.name ?? '' }, action, async (source, recent, full) => {
+        return pickSongs(manager, source, recent, full)
       })
-      if (action.type === 'audioTrace') return new Response(null, { status: 204 })
-      const response = reply()
-      await options.save?.()
-      return response
-    } catch (e) {
-      if (!(e instanceof GameError)) console.error('Game action failed')
-      return reply(e instanceof GameError ? e.message : 'Something went wrong. Try again.')
+      await sync?.()
+      return reply()
+    } catch (error) {
+      if (!(error instanceof GameError)) console.error('Game action failed', error)
+      return reply(error instanceof GameError ? error.message : 'Something went wrong. Try again.')
     }
   }
 
   return (req: Request) => {
     switch (new URL(req.url).pathname) {
-      case '/api/spotify/token':
-        return handleToken(req)
       case '/api/game':
         return handleGame(req)
-      case '/api/auth/sign-in/social':
-        if (!clientId) return Response.json({ message: 'Set SPOTIFY_CLIENT_ID in .env to connect.' }, { status: 503 })
-        return auth.handler(req)
-      case '/api/auth/callback/spotify':
-      case '/api/auth/sign-out':
-        return auth.handler(req)
-      case '/api/auth/error':
-        return Response.redirect(origin + '/?error=spotify')
+      case '/api/broadcasters':
+        return manager.status().then(broadcasters => Response.json(
+          { broadcasters },
+          { headers: { 'cache-control': 'no-store' } },
+        ))
       default:
         return new Response('Not found', { status: 404 })
     }

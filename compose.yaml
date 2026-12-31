@@ -1,0 +1,16 @@
+services:
+  music-imposter:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      # Optional: set this if players reach the server through a tunnel/proxy.
+      # PUBLIC_URL: https://music.example.ts.net
+      BROADCASTER_DIR: /data
+      LIBRESPOT_BIN: /app/.broadcast/bin/go-librespot
+    volumes:
+      - music-imposter-data:/data
+
+volumes:
+  music-imposter-data:

@@ -9,7 +9,7 @@ export default defineConfig({
     channel: 'chrome',
   },
   webServer: {
-    command: 'bun tests/browser/mock-spotify.ts',
+    command: 'bun tests/browser/mock-server.ts',
     url: 'http://127.0.0.1:4317',
   },
 })

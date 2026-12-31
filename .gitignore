@@ -6,6 +6,7 @@ dist/
 test-results/
 .audio/
 .local/
+.broadcast/
 .cloudflare/
 .wrangler/
 .dev.vars*

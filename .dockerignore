@@ -1,0 +1,12 @@
+node_modules
+.broadcast
+.env*
+!.env.example
+.local
+dist
+test-results
+.audio
+.cloudflare
+.wrangler
+.dev.vars*
+.git

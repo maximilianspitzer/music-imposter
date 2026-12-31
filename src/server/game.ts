@@ -1,6 +1,9 @@
 import { randomInt } from 'node:crypto'
 import { isSource, type Source } from '../genres'
-import { playbackReasons, CLIP_MS, CODE_LENGTH, MIN_PLAYERS, type Action, type Player, type RoomView, type Track } from '../shared'
+import {
+  CLIP_MS, CODE_LENGTH, MIN_PLAYERS,
+  type Action, type Phase, type Player, type Role, type RoomView, type Track,
+} from '../shared'
 
 export class GameError extends Error {}
 
@@ -11,9 +14,7 @@ type Round = {
   odd: Track
   loadingAt: number
   ready: Set<string>
-  playing: Set<string>
   full: boolean
-  playAt?: number
   startAt?: number
   durationMs: number
   ended?: boolean
@@ -32,17 +33,13 @@ type Room = {
 
 type SelectSongs = (source: Source, recent: string[], full: boolean) => Promise<{ common: Track; odd: Track }>
 
-const playbackEvents = new Set([
-  'advancing', 'muted', 'fixed-volume', 'paused', 'hold', 'retry', 'resume', 'mismatch', 'blocked', 'resumed',
-  'sdk-drm', 'sdk-network', 'sdk-autoplay', 'sdk-track', 'sdk-decode', 'sdk-other', 'sdk-aborted',
-])
 const PRESENCE_MS = 35_000
 const LOAD_MS = 45_000
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
 const pick = <T>(list: T[]) => list[randomInt(list.length)]
 const publicPlayer = ({ id, name }: Member): Player => ({ id, name })
 
-function phase(room: Room, now: number): RoomView['phase'] {
+function phase(room: Room, now: number): Phase {
   const round = room.round
   if (!round) return 'lobby'
   if (round.result) return 'results'
@@ -50,27 +47,33 @@ function phase(room: Room, now: number): RoomView['phase'] {
   return !round.ended && now < round.startAt + round.durationMs ? 'listening' : 'voting'
 }
 
-function logAudio(room: Room, event: string, now: number, player?: Member) {
-  const round = room.round!
+function logAudio(room: Room, event: string, now: number) {
+  const round = room.round
   console.info({
-    message: 'spotify-audio ' + event, round: room.number, roundTime: round.loadingAt,
-    seat: player ? room.players.indexOf(player) + 1 : undefined,
-    elapsedMs: now - round.loadingAt, launchDeltaMs: round.playAt && now - round.playAt,
-    players: room.players.length, ready: round.ready.size, playing: round.playing.size,
-    phase: phase(room, now), full: round.full,
+    message: 'audio ' + event,
+    room: room.code,
+    round: room.number,
+    elapsedMs: round && round.startAt ? now - round.startAt : undefined,
+    players: room.players.length,
+    ready: round?.ready.size,
+    phase: phase(room, now),
   })
 }
 
 function beginRound(room: Room, player: Member, common: Track, odd: Track, full: boolean, now: number) {
   room.recent = [...(room.recent ?? []), common.id, odd.id].slice(-10)
   room.round = {
-    common, odd, imposter: pick(room.players), loadingAt: now, full,
+    common, odd,
+    // Solo test rounds always use the Host broadcaster's common track, so they
+    // can be verified with only one paired Spotify account.
+    imposter: room.test ? { id: 'test-imposter', name: 'Imposter', lastSeen: now } : pick(room.players),
+    loadingAt: now, full,
     durationMs: full ? Math.max(common.durationMs, odd.durationMs) : CLIP_MS,
-    ready: new Set(), playing: new Set(), votes: new Map(),
+    ready: new Set(), votes: new Map(),
   }
   room.number++
-  logAudio(room, 'start', now, player)
   room.message = undefined
+  logAudio(room, 'start', now)
 }
 
 function cancel(room: Room, message: string) {
@@ -83,7 +86,24 @@ export type GameState = {
   seats: Map<string, { room: Room; player: Member }>
 }
 
-// The keys are private Spotify identities. Only room-local IDs leave the server.
+export type ActiveRound = {
+  code: string
+  number: number
+  phase: Phase
+  test: boolean
+  imposterId: string
+  common: Track
+  odd: Track
+  full: boolean
+  durationMs: number
+  startAt?: number
+  ended: boolean
+  players: number
+  ready: number
+  hasResult: boolean
+}
+
+// The keys are anonymous browser identities. Only room-local IDs leave the server.
 export class Game {
   private rooms: GameState['rooms']
   private seats: GameState['seats']
@@ -93,7 +113,7 @@ export class Game {
     this.seats = state?.seats ?? new Map()
   }
 
-  // Store both indexes together so structured clone preserves shared player references.
+  // Keep both indexes together so structured clone preserves shared references.
   snapshot(): GameState | undefined {
     if (this.rooms.size) return { rooms: this.rooms, seats: this.seats }
   }
@@ -124,12 +144,70 @@ export class Game {
     for (const [id, { player, room }] of this.seats) {
       if (now - player.lastSeen > PRESENCE_MS) this.leave(id)
       else if (room.test && phase(room, now) === 'voting') this.leave(id)
-      else if (room.round && !room.round.startAt && now - (room.round.playAt ?? room.round.loadingAt) > LOAD_MS) {
+      else if (room.round && !room.round.startAt && now - room.round.loadingAt > LOAD_MS) {
         logAudio(room, 'timeout', now)
         if (room.test) this.leave(id)
-        else cancel(room, 'A player couldn’t load Spotify. Try again.')
+        else cancel(room, 'A player couldn’t start the audio. Try again.')
       }
     }
+  }
+
+  /** Called by the local audio coordinator once both Spotify broadcasters produced their first frame. */
+  beginBroadcast(code: string, number: number, startAt: number, now = Date.now()): boolean {
+    const room = this.rooms.get(code)
+    const round = room?.round
+    if (!room || !round || room.number !== number || round.startAt || round.result || round.ended) return false
+    if (round.ready.size !== room.players.length) return false
+    round.startAt = startAt
+    logAudio(room, 'started', now)
+    return true
+  }
+
+  /** Cancel a round when the local Spotify broadcasters fail to start. */
+  failBroadcast(code: string, number: number, message: string): boolean {
+    const room = this.rooms.get(code)
+    const round = room?.round
+    if (!room || !round || room.number !== number || round.result) return false
+    logAudio(room, 'failed', Date.now())
+    cancel(room, message)
+    return true
+  }
+
+  activeRounds(now = Date.now()): ActiveRound[] {
+    const rounds: ActiveRound[] = []
+    for (const room of this.rooms.values()) {
+      const round = room.round
+      if (!round) continue
+      rounds.push({
+        code: room.code,
+        number: room.number,
+        phase: phase(room, now),
+        test: !!room.test,
+        imposterId: round.imposter.id,
+        common: round.common,
+        odd: round.odd,
+        full: round.full,
+        durationMs: round.durationMs,
+        startAt: round.startAt,
+        ended: !!round.ended,
+        players: room.players.length,
+        ready: round.ready.size,
+        hasResult: !!round.result,
+      })
+    }
+    return rounds
+  }
+
+  roomCodeFor(id: string): string | undefined {
+    return this.seats.get(id)?.room.code
+  }
+
+  roleFor(id: string, code: string, number: number): Role | undefined {
+    const seat = this.seats.get(id)
+    if (!seat || seat.room.code !== code) return undefined
+    const round = seat.room.round
+    if (!round || seat.room.number !== number) return undefined
+    return seat.player === round.imposter ? 'odd' : 'common'
   }
 
   async act(user: Player, action: Action, select: SelectSongs, now = Date.now()) {
@@ -180,48 +258,19 @@ export class Game {
     }
 
     if (!round || round.result || action.number !== room.number) throw new GameError('Round changed.')
-    if (action.type === 'audioTrace') {
-      if (typeof action.event !== 'string' || !(
-        playbackReasons.has(action.event) || playbackEvents.has(action.event) || /^(http|transfer)-[245]\d{2}$/.test(action.event)
-      )) {
-        throw new GameError('Invalid playback trace.')
-      }
-      logAudio(room, action.event, now, player)
-    } else if (action.type === 'audioIssue') {
-      if (typeof action.reason !== 'string' ||
-          !/^((play|transfer)-[45]\d{2}|play-network|token|device|playback|park|volume|cue-timeout|play-timeout|authentication_error|initialization_error|account_error)$/.test(action.reason)) {
-        throw new GameError('Invalid playback issue.')
-      }
-      if (!round.startAt) {
-        round.playing.delete(player.id)
-        if (!round.playAt) round.ready.delete(player.id)
-      }
-      logAudio(room, action.reason, now, player)
-    } else if (action.type === 'failed') {
-      // Older clients sent this automatically on any Spotify failure.
-      logAudio(room, 'legacy-failure', now, player)
-      throw new GameError('Refresh this page to reconnect audio.')
-    } else if (action.type === 'cancel') {
-      logAudio(room, 'cancel', now, player)
+    if (action.type === 'cancel') {
+      logAudio(room, 'cancel', now)
       if (room.test) return this.leave(user.id)
       if (phase(room, now) !== 'voting') cancel(room, 'A player stopped the round.')
     } else if (action.type === 'ready') {
       round.ready.add(player.id)
-      if (!round.playAt && round.ready.size === players.length) round.playAt = now + 1800
-      logAudio(room, action.type, now, player)
-    } else if (action.type === 'playing') {
-      if (!round.playAt || now < round.playAt - 250) throw new GameError('Wait for the other players.')
-      round.playing.add(player.id)
-      // One clock for both tracks. Slow autoplay must not eat into anyone's turn.
-      if (!round.startAt && round.playing.size === players.length) {
-        round.startAt = Math.max(round.playAt, now)
-      }
-      logAudio(room, action.type, now, player)
+      logAudio(room, action.type, now)
     } else if (action.type === 'end') {
       if (players[0] !== player || !round.full || phase(room, now) !== 'listening') {
         throw new GameError('Only the host can end a full song early.')
       }
       round.ended = true
+      logAudio(room, 'end', now)
     } else if (action.type === 'vote') {
       if (phase(room, now) !== 'voting') throw new GameError('Voting hasn’t started.')
       if (round.votes.has(player.id)) throw new GameError('You already voted.')
@@ -263,8 +312,7 @@ export class Game {
         view.track = { id, durationMs }
         view.full = round.full
         view.durationMs = round.durationMs
-        view.readyCount = round.playAt ? round.playing.size : round.ready.size
-        view.playAt = round.playAt
+        view.readyCount = round.ready.size
         view.startAt = round.startAt
       }
     }
