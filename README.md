@@ -2,6 +2,8 @@
 
 A party game for three or more people. It runs entirely on your own machine (for example a Proxmox VM or LXC). Two Spotify Premium broadcaster accounts on the server play the two tracks; players only enter a name and listen in their browser. No player needs a Spotify account.
 
+**New here?** Follow the step-by-step [setup tutorial with screenshots](docs/tutorial.md) for local and Proxmox setup.
+
 ## How it works
 
 - The Bun server in `src/server` runs the game, the WebSocket audio relay and two `go-librespot` daemons: a **Host** broadcaster for everyone else’s song and a **Co-host** broadcaster for the imposter’s song.
